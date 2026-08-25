@@ -35,15 +35,15 @@ defmodule SymphonyElixir.Tracker.Memory do
      end)}
   end
 
-  @spec create_comment(String.t(), String.t()) :: :ok | {:error, term()}
-  def create_comment(issue_id, body) do
-    send_event({:memory_tracker_comment, issue_id, body})
+  @spec create_comment(String.t() | map(), String.t()) :: :ok | {:error, term()}
+  def create_comment(issue_or_id, body) do
+    send_event({:memory_tracker_comment, issue_id(issue_or_id), body})
     :ok
   end
 
-  @spec update_issue_state(String.t(), String.t()) :: :ok | {:error, term()}
-  def update_issue_state(issue_id, state_name) do
-    send_event({:memory_tracker_state_update, issue_id, state_name})
+  @spec update_issue_state(String.t() | map(), String.t()) :: :ok | {:error, term()}
+  def update_issue_state(issue_or_id, state_name) do
+    send_event({:memory_tracker_state_update, issue_id(issue_or_id), state_name})
     :ok
   end
 
@@ -61,6 +61,10 @@ defmodule SymphonyElixir.Tracker.Memory do
       _ -> :ok
     end
   end
+
+  defp issue_id(%{id: issue_id}) when is_binary(issue_id), do: issue_id
+  defp issue_id(issue_id) when is_binary(issue_id), do: issue_id
+  defp issue_id(_issue_or_id), do: nil
 
   defp normalize_state(state) when is_binary(state) do
     state

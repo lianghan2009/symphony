@@ -51,6 +51,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:project_slug, :string)
       field(:assignee, :string)
       field(:required_labels, {:array, :string}, default: [])
+      field(:mutation_project_allowlist, {:array, :string}, default: [])
       field(:active_states, {:array, :string}, default: ["Todo", "In Progress"])
       field(:terminal_states, {:array, :string}, default: ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"])
     end
@@ -60,7 +61,17 @@ defmodule SymphonyElixir.Config.Schema do
       schema
       |> cast(
         attrs,
-        [:kind, :endpoint, :api_key, :project_slug, :assignee, :required_labels, :active_states, :terminal_states],
+        [
+          :kind,
+          :endpoint,
+          :api_key,
+          :project_slug,
+          :assignee,
+          :required_labels,
+          :mutation_project_allowlist,
+          :active_states,
+          :terminal_states
+        ],
         empty_values: []
       )
       |> update_change(:required_labels, fn labels ->
@@ -68,6 +79,14 @@ defmodule SymphonyElixir.Config.Schema do
         |> Enum.map(&(String.trim(&1) |> String.downcase()))
         |> Enum.uniq()
       end)
+      |> update_change(:mutation_project_allowlist, &normalize_string_list/1)
+    end
+
+    defp normalize_string_list(values) when is_list(values) do
+      values
+      |> Enum.map(&String.trim/1)
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
     end
   end
 
@@ -115,13 +134,49 @@ defmodule SymphonyElixir.Config.Schema do
     embedded_schema do
       field(:ssh_hosts, {:array, :string}, default: [])
       field(:max_concurrent_agents_per_host, :integer)
+      field(:environment_allowlist, {:array, :string}, default: [])
+      field(:environment_from, :map, default: %{})
+      field(:github_repository_allowlist, {:array, :string}, default: [])
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
     def changeset(schema, attrs) do
       schema
-      |> cast(attrs, [:ssh_hosts, :max_concurrent_agents_per_host], empty_values: [])
+      |> cast(
+        attrs,
+        [
+          :ssh_hosts,
+          :max_concurrent_agents_per_host,
+          :environment_allowlist,
+          :environment_from,
+          :github_repository_allowlist
+        ],
+        empty_values: []
+      )
       |> validate_number(:max_concurrent_agents_per_host, greater_than: 0)
+      |> update_change(:environment_allowlist, &normalize_env_names/1)
+      |> update_change(:environment_from, &normalize_env_mapping/1)
+      |> update_change(:github_repository_allowlist, &normalize_repositories/1)
+    end
+
+    defp normalize_env_names(values) when is_list(values) do
+      values
+      |> Enum.map(&(String.trim(&1) |> String.upcase()))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+    end
+
+    defp normalize_env_mapping(values) when is_map(values) do
+      Map.new(values, fn {child, parent} ->
+        {child |> to_string() |> String.trim() |> String.upcase(), parent |> to_string() |> String.trim()}
+      end)
+    end
+
+    defp normalize_repositories(values) when is_list(values) do
+      values
+      |> Enum.map(&(String.trim(&1) |> String.downcase()))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
     end
   end
 
@@ -217,13 +272,44 @@ defmodule SymphonyElixir.Config.Schema do
       field(:after_run, :string)
       field(:before_remove, :string)
       field(:timeout_ms, :integer, default: 60_000)
+      field(:runner, :map)
+      field(:environment_allowlist, {:array, :string}, default: [])
+      field(:environment_from, :map, default: %{})
     end
 
     @spec changeset(%__MODULE__{}, map()) :: Ecto.Changeset.t()
     def changeset(schema, attrs) do
       schema
-      |> cast(attrs, [:after_create, :before_run, :after_run, :before_remove, :timeout_ms], empty_values: [])
+      |> cast(
+        attrs,
+        [
+          :after_create,
+          :before_run,
+          :after_run,
+          :before_remove,
+          :timeout_ms,
+          :runner,
+          :environment_allowlist,
+          :environment_from
+        ],
+        empty_values: []
+      )
       |> validate_number(:timeout_ms, greater_than: 0)
+      |> update_change(:environment_allowlist, &normalize_env_names/1)
+      |> update_change(:environment_from, &normalize_env_mapping/1)
+    end
+
+    defp normalize_env_names(values) when is_list(values) do
+      values
+      |> Enum.map(&(String.trim(&1) |> String.upcase()))
+      |> Enum.reject(&(&1 == ""))
+      |> Enum.uniq()
+    end
+
+    defp normalize_env_mapping(values) when is_map(values) do
+      Map.new(values, fn {child, parent} ->
+        {child |> to_string() |> String.trim() |> String.upcase(), parent |> to_string() |> String.trim()}
+      end)
     end
   end
 
@@ -281,17 +367,71 @@ defmodule SymphonyElixir.Config.Schema do
 
   @spec parse(map()) :: {:ok, %__MODULE__{}} | {:error, {:invalid_workflow_config, String.t()}}
   def parse(config) when is_map(config) do
-    config
-    |> normalize_keys()
-    |> drop_nil_values()
-    |> changeset()
-    |> apply_action(:validate)
-    |> case do
-      {:ok, settings} ->
-        {:ok, finalize_settings(settings)}
+    normalized = config |> normalize_keys() |> drop_nil_values()
 
-      {:error, changeset} ->
-        {:error, {:invalid_workflow_config, format_errors(changeset)}}
+    with :ok <- validate_strict_numeric_types(normalized) do
+      normalized
+      |> changeset()
+      |> apply_action(:validate)
+      |> case do
+        {:ok, settings} ->
+          {:ok, finalize_settings(settings)}
+
+        {:error, changeset} ->
+          {:error, {:invalid_workflow_config, format_errors(changeset)}}
+      end
+    end
+  end
+
+  @strict_integer_paths [
+    ["polling", "interval_ms"],
+    ["worker", "max_concurrent_agents_per_host"],
+    ["agent", "max_concurrent_agents"],
+    ["agent", "max_turns"],
+    ["agent", "max_retry_backoff_ms"],
+    ["codex", "turn_timeout_ms"],
+    ["codex", "read_timeout_ms"],
+    ["codex", "stall_timeout_ms"],
+    ["hooks", "timeout_ms"],
+    ["observability", "refresh_ms"],
+    ["observability", "render_interval_ms"],
+    ["server", "port"]
+  ]
+
+  defp validate_strict_numeric_types(config) do
+    if get_in(config, ["hooks", "runner", "kind"]) == "wsl2_mount_namespace" do
+      errors =
+        Enum.flat_map(@strict_integer_paths, fn path ->
+          case get_in(config, path) do
+            nil -> []
+            value when is_integer(value) -> []
+            _value -> [Enum.join(path, ".") <> " must be an integer without string coercion"]
+          end
+        end) ++ strict_state_limit_type_errors(config)
+
+      case errors do
+        [] -> :ok
+        _ -> {:error, {:invalid_workflow_config, Enum.join(errors, ", ")}}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp strict_state_limit_type_errors(config) do
+    case get_in(config, ["agent", "max_concurrent_agents_by_state"]) do
+      nil ->
+        []
+
+      limits when is_map(limits) ->
+        Enum.flat_map(limits, fn {state, value} ->
+          if is_integer(value),
+            do: [],
+            else: ["agent.max_concurrent_agents_by_state.#{state} must be an integer without string coercion"]
+        end)
+
+      _ ->
+        ["agent.max_concurrent_agents_by_state must be a map of integers"]
     end
   end
 
@@ -312,16 +452,27 @@ defmodule SymphonyElixir.Config.Schema do
   @spec resolve_runtime_turn_sandbox_policy(%__MODULE__{}, Path.t() | nil, keyword()) ::
           {:ok, map()} | {:error, term()}
   def resolve_runtime_turn_sandbox_policy(settings, workspace \\ nil, opts \\ []) do
-    case settings.codex.turn_sandbox_policy do
-      %{} = policy ->
-        {:ok, policy}
+    if hard_isolation?(settings) do
+      resolve_hard_isolation_turn_sandbox_policy(settings, workspace, opts)
+    else
+      case settings.codex.turn_sandbox_policy do
+        %{} = policy ->
+          {:ok, policy}
 
-      _ ->
-        workspace
-        |> default_workspace_root(settings.workspace.root)
-        |> default_runtime_turn_sandbox_policy(opts)
+        _ ->
+          workspace
+          |> default_workspace_root(settings.workspace.root)
+          |> default_runtime_turn_sandbox_policy(opts)
+      end
     end
   end
+
+  @spec hard_isolation?(%__MODULE__{}) :: boolean()
+  def hard_isolation?(%__MODULE__{hooks: %{runner: %{} = runner}}) do
+    Map.get(runner, "kind") == "wsl2_mount_namespace"
+  end
+
+  def hard_isolation?(%__MODULE__{}), do: false
 
   @spec normalize_issue_state(String.t()) :: String.t()
   def normalize_issue_state(state_name) when is_binary(state_name) do
@@ -510,6 +661,87 @@ defmodule SymphonyElixir.Config.Schema do
   defp default_runtime_turn_sandbox_policy(workspace_root, _opts) do
     {:error, {:unsafe_turn_sandbox_policy, {:invalid_workspace_root, workspace_root}}}
   end
+
+  defp resolve_hard_isolation_turn_sandbox_policy(settings, workspace, opts) do
+    cond do
+      Keyword.get(opts, :remote, false) ->
+        {:error, {:unsafe_turn_sandbox_policy, :restricted_remote_worker_not_supported}}
+
+      not is_map(settings.codex.turn_sandbox_policy) ->
+        {:error, {:unsafe_turn_sandbox_policy, :explicit_policy_required}}
+
+      true ->
+        with :ok <- validate_hard_isolation_policy(settings.codex.turn_sandbox_policy),
+             workspace_root <- default_workspace_root(workspace, settings.workspace.root),
+             expanded_workspace_root <- expand_local_workspace_root(workspace_root),
+             {:ok, canonical_workspace_root} <- PathSafety.canonicalize(expanded_workspace_root) do
+          {:ok,
+           %{
+             "type" => "workspaceWrite",
+             "writableRoots" => [canonical_workspace_root],
+             "networkAccess" => true,
+             "excludeTmpdirEnvVar" => true,
+             "excludeSlashTmp" => true
+           }}
+        end
+    end
+  end
+
+  defp validate_hard_isolation_policy(policy) when is_map(policy) do
+    allowed_keys =
+      MapSet.new([
+        "type",
+        "networkAccess",
+        "excludeTmpdirEnvVar",
+        "excludeSlashTmp"
+      ])
+
+    unexpected_keys =
+      policy
+      |> Map.keys()
+      |> Enum.reject(&MapSet.member?(allowed_keys, &1))
+
+    cond do
+      contains_danger_full_access?(policy) ->
+        {:error, {:unsafe_turn_sandbox_policy, :danger_full_access}}
+
+      unexpected_keys != [] ->
+        {:error, {:unsafe_turn_sandbox_policy, {:unexpected_keys, Enum.sort(unexpected_keys)}}}
+
+      Map.get(policy, "type") != "workspaceWrite" ->
+        {:error, {:unsafe_turn_sandbox_policy, :workspace_write_required}}
+
+      Map.get(policy, "networkAccess") != true ->
+        {:error, {:unsafe_turn_sandbox_policy, :network_access_required}}
+
+      Map.get(policy, "excludeTmpdirEnvVar") != true ->
+        {:error, {:unsafe_turn_sandbox_policy, :tmpdir_exclusion_required}}
+
+      Map.get(policy, "excludeSlashTmp") != true ->
+        {:error, {:unsafe_turn_sandbox_policy, :slash_tmp_exclusion_required}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp contains_danger_full_access?(value) when is_map(value) do
+    Enum.any?(value, fn {key, nested} ->
+      contains_danger_full_access?(key) or contains_danger_full_access?(nested)
+    end)
+  end
+
+  defp contains_danger_full_access?(value) when is_list(value),
+    do: Enum.any?(value, &contains_danger_full_access?/1)
+
+  defp contains_danger_full_access?(value) when is_binary(value) do
+    value
+    |> String.replace(~r/[^A-Za-z]/, "")
+    |> String.downcase()
+    |> Kernel.==("dangerfullaccess")
+  end
+
+  defp contains_danger_full_access?(_value), do: false
 
   defp default_workspace_root(workspace, _fallback) when is_binary(workspace) and workspace != "",
     do: workspace

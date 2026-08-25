@@ -5,7 +5,7 @@ defmodule SymphonyElixir.Linear.Adapter do
 
   @behaviour SymphonyElixir.Tracker
 
-  alias SymphonyElixir.Linear.Client
+  alias SymphonyElixir.{Config, HardIsolation, Linear.Client}
 
   @create_comment_mutation """
   mutation SymphonyCreateComment($issueId: String!, $body: String!) {
@@ -46,9 +46,10 @@ defmodule SymphonyElixir.Linear.Adapter do
   @spec fetch_issue_states_by_ids([String.t()]) :: {:ok, [term()]} | {:error, term()}
   def fetch_issue_states_by_ids(issue_ids), do: client_module().fetch_issue_states_by_ids(issue_ids)
 
-  @spec create_comment(String.t(), String.t()) :: :ok | {:error, term()}
-  def create_comment(issue_id, body) when is_binary(issue_id) and is_binary(body) do
-    with {:ok, response} <- client_module().graphql(@create_comment_mutation, %{issueId: issue_id, body: body}),
+  @spec create_comment(String.t() | map(), String.t()) :: :ok | {:error, term()}
+  def create_comment(issue_or_id, body) when is_binary(body) do
+    with {:ok, issue_id} <- authorize_mutation_target(issue_or_id),
+         {:ok, response} <- client_module().graphql(@create_comment_mutation, %{issueId: issue_id, body: body}),
          true <- get_in(response, ["data", "commentCreate", "success"]) == true do
       :ok
     else
@@ -58,10 +59,10 @@ defmodule SymphonyElixir.Linear.Adapter do
     end
   end
 
-  @spec update_issue_state(String.t(), String.t()) :: :ok | {:error, term()}
-  def update_issue_state(issue_id, state_name)
-      when is_binary(issue_id) and is_binary(state_name) do
-    with {:ok, state_id} <- resolve_state_id(issue_id, state_name),
+  @spec update_issue_state(String.t() | map(), String.t()) :: :ok | {:error, term()}
+  def update_issue_state(issue_or_id, state_name) when is_binary(state_name) do
+    with {:ok, issue_id} <- authorize_mutation_target(issue_or_id),
+         {:ok, state_id} <- resolve_state_id(issue_id, state_name),
          {:ok, response} <-
            client_module().graphql(@update_state_mutation, %{issueId: issue_id, stateId: state_id}),
          true <- get_in(response, ["data", "issueUpdate", "success"]) == true do
@@ -75,6 +76,10 @@ defmodule SymphonyElixir.Linear.Adapter do
 
   defp client_module do
     Application.get_env(:symphony_elixir, :linear_client_module, Client)
+  end
+
+  defp authorize_mutation_target(issue_or_id) do
+    HardIsolation.authorize_tracker_mutation(Config.settings!(), issue_or_id)
   end
 
   defp resolve_state_id(issue_id, state_name) do

@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Workspace do
   """
 
   require Logger
-  alias SymphonyElixir.{Config, PathSafety, SSH}
+  alias SymphonyElixir.{Config, HardIsolation, HookRunner, PathSafety, SSH}
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
 
@@ -91,13 +91,17 @@ defmodule SymphonyElixir.Workspace do
   def remove(workspace, nil) do
     case File.exists?(workspace) do
       true ->
-        case validate_workspace_path(workspace, nil) do
-          :ok ->
-            maybe_run_before_remove_hook(workspace, nil)
-            File.rm_rf(workspace)
+        if HardIsolation.enabled?(Config.settings!()) do
+          remove_hard_isolation_workspace(workspace)
+        else
+          case validate_workspace_path(workspace, nil) do
+            :ok ->
+              maybe_run_before_remove_hook(workspace, nil)
+              File.rm_rf(workspace)
 
-          {:error, reason} ->
-            {:error, reason, ""}
+            {:error, reason} ->
+              {:error, reason, ""}
+          end
         end
 
       false ->
@@ -121,6 +125,22 @@ defmodule SymphonyElixir.Workspace do
 
       {:ok, {output, status}} ->
         {:error, {:workspace_remove_failed, worker_host, status, output}, ""}
+
+      {:error, reason} ->
+        {:error, reason, ""}
+    end
+  end
+
+  defp remove_hard_isolation_workspace(workspace) do
+    with :ok <- validate_workspace_path(workspace, nil),
+         {:ok, identity_before_hook} <- PathSafety.identity(workspace),
+         :ok <- maybe_run_before_remove_hook(workspace, nil),
+         :ok <- validate_workspace_path(workspace, nil),
+         {:ok, ^identity_before_hook} <- PathSafety.identity(workspace) do
+      File.rm_rf(workspace)
+    else
+      {:ok, changed_identity} ->
+        {:error, {:workspace_identity_changed_before_delete, changed_identity}, ""}
 
       {:error, reason} ->
         {:error, reason, ""}
@@ -194,13 +214,35 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp workspace_path_for_issue(safe_id, nil) when is_binary(safe_id) do
-    Config.settings!().workspace.root
-    |> Path.join(safe_id)
-    |> PathSafety.canonicalize()
+    settings = Config.settings!()
+    leaf = if HardIsolation.enabled?(settings), do: guid_issue_leaf(settings, safe_id), else: safe_id
+    workspace = Path.join(settings.workspace.root, leaf)
+
+    if HardIsolation.enabled?(settings) do
+      case HardIsolation.validate_workspace(settings, workspace, allow_missing_leaf: true) do
+        {:ok, %{issue: issue}} -> {:ok, issue}
+        {:error, reason} -> {:error, reason}
+      end
+    else
+      PathSafety.canonicalize(workspace)
+    end
   end
 
   defp workspace_path_for_issue(safe_id, worker_host) when is_binary(safe_id) and is_binary(worker_host) do
-    {:ok, Path.join(Config.settings!().workspace.root, safe_id)}
+    if HardIsolation.enabled?(Config.settings!()) do
+      {:error, {:restricted_remote_worker_not_supported, worker_host}}
+    else
+      {:ok, Path.join(Config.settings!().workspace.root, safe_id)}
+    end
+  end
+
+  defp guid_issue_leaf(settings, safe_id) do
+    suffix =
+      :crypto.hash(:sha256, settings.tracker.project_slug <> ":" <> safe_id)
+      |> binary_part(0, 16)
+      |> Base.encode16(case: :lower)
+
+    safe_id <> "--" <> suffix
   end
 
   defp safe_identifier(identifier) do
@@ -298,7 +340,7 @@ defmodule SymphonyElixir.Workspace do
 
     task =
       Task.async(fn ->
-        System.cmd("sh", ["-lc", command], cd: workspace, stderr_to_stdout: true)
+        HookRunner.run(command, workspace)
       end)
 
     case Task.yield(task, timeout_ms) do
@@ -356,8 +398,44 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp validate_workspace_path(workspace, nil) when is_binary(workspace) do
+    settings = Config.settings!()
+
+    if HardIsolation.enabled?(settings) do
+      case HardIsolation.validate_workspace(settings, workspace, allow_missing_leaf: not File.exists?(workspace)) do
+        {:ok, %{issue: canonical_workspace}} ->
+          if same_path?(canonical_workspace, workspace),
+            do: :ok,
+            else: {:error, {:workspace_identity_mismatch, workspace, canonical_workspace}}
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+    else
+      validate_legacy_workspace_path(workspace, settings)
+    end
+  end
+
+  defp validate_workspace_path(workspace, worker_host)
+       when is_binary(workspace) and is_binary(worker_host) do
+    if HardIsolation.enabled?(Config.settings!()) do
+      {:error, {:restricted_remote_worker_not_supported, worker_host}}
+    else
+      cond do
+        String.trim(workspace) == "" ->
+          {:error, {:workspace_path_unreadable, workspace, :empty}}
+
+        String.contains?(workspace, ["\n", "\r", <<0>>]) ->
+          {:error, {:workspace_path_unreadable, workspace, :invalid_characters}}
+
+        true ->
+          :ok
+      end
+    end
+  end
+
+  defp validate_legacy_workspace_path(workspace, settings) do
     expanded_workspace = Path.expand(workspace)
-    expanded_root = Path.expand(Config.settings!().workspace.root)
+    expanded_root = Path.expand(settings.workspace.root)
     expanded_root_prefix = expanded_root <> "/"
 
     with {:ok, canonical_workspace} <- PathSafety.canonicalize(expanded_workspace),
@@ -383,18 +461,8 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp validate_workspace_path(workspace, worker_host)
-       when is_binary(workspace) and is_binary(worker_host) do
-    cond do
-      String.trim(workspace) == "" ->
-        {:error, {:workspace_path_unreadable, workspace, :empty}}
-
-      String.contains?(workspace, ["\n", "\r", <<0>>]) ->
-        {:error, {:workspace_path_unreadable, workspace, :invalid_characters}}
-
-      true ->
-        :ok
-    end
+  defp same_path?(left, right) do
+    String.downcase(Path.expand(left)) == String.downcase(Path.expand(right))
   end
 
   defp remote_shell_assign(variable_name, raw_path)

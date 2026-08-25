@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
 
   require Logger
-  alias SymphonyElixir.{Codex.DynamicTool, Config, PathSafety, SSH}
+  alias SymphonyElixir.{Codex.DynamicTool, Config, EnvironmentPolicy, HardIsolation, PathSafety, SSH}
 
   @initialize_id 1
   @thread_start_id 2
@@ -27,7 +27,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   @spec run(Path.t(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def run(workspace, prompt, issue, opts \\ []) do
-    with {:ok, session} <- start_session(workspace, opts) do
+    with {:ok, session} <- start_session(workspace, Keyword.put_new(opts, :issue, issue)) do
       try do
         run_turn(session, prompt, issue, opts)
       after
@@ -39,13 +39,16 @@ defmodule SymphonyElixir.Codex.AppServer do
   @spec start_session(Path.t(), keyword()) :: {:ok, session()} | {:error, term()}
   def start_session(workspace, opts \\ []) do
     worker_host = Keyword.get(opts, :worker_host)
+    issue = Keyword.get(opts, :issue)
 
     with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
-         {:ok, port} <- start_port(expanded_workspace, worker_host) do
+         {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
+         {:ok, worker_environment} <- worker_environment(expanded_workspace),
+         :ok <- prepare_worker_environment(worker_environment),
+         {:ok, port} <- start_port(expanded_workspace, worker_host, worker_environment) do
       metadata = port_metadata(port, worker_host)
 
-      with {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
-           {:ok, thread_id} <- do_start_session(port, expanded_workspace, session_policies) do
+      with {:ok, thread_id} <- do_start_session(port, expanded_workspace, session_policies, issue) do
         {:ok,
          %{
            port: port,
@@ -85,7 +88,7 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     tool_executor =
       Keyword.get(opts, :tool_executor, fn tool, arguments ->
-        DynamicTool.execute(tool, arguments)
+        DynamicTool.execute(tool, arguments, issue: issue)
       end)
 
     case start_turn(port, thread_id, prompt, issue, workspace, approval_policy, turn_sandbox_policy) do
@@ -145,8 +148,35 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp validate_workspace_cwd(workspace, nil) when is_binary(workspace) do
+    settings = Config.settings!()
+
+    if HardIsolation.enabled?(settings) do
+      case HardIsolation.validate_workspace(settings, workspace) do
+        {:ok, %{issue: canonical_workspace}} -> {:ok, canonical_workspace}
+        {:error, reason} -> {:error, {:invalid_workspace_cwd, :hard_isolation_refused, reason}}
+      end
+    else
+      validate_legacy_workspace_cwd(workspace, settings)
+    end
+  end
+
+  defp validate_workspace_cwd(workspace, worker_host)
+       when is_binary(workspace) and is_binary(worker_host) do
+    cond do
+      String.trim(workspace) == "" ->
+        {:error, {:invalid_workspace_cwd, :empty_remote_workspace, worker_host}}
+
+      String.contains?(workspace, ["\n", "\r", <<0>>]) ->
+        {:error, {:invalid_workspace_cwd, :invalid_remote_workspace, worker_host, workspace}}
+
+      true ->
+        {:ok, workspace}
+    end
+  end
+
+  defp validate_legacy_workspace_cwd(workspace, settings) do
     expanded_workspace = Path.expand(workspace)
-    expanded_root = Path.expand(Config.settings!().workspace.root)
+    expanded_root = Path.expand(settings.workspace.root)
     expanded_root_prefix = expanded_root <> "/"
 
     with {:ok, canonical_workspace} <- PathSafety.canonicalize(expanded_workspace),
@@ -172,46 +202,57 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp validate_workspace_cwd(workspace, worker_host)
-       when is_binary(workspace) and is_binary(worker_host) do
-    cond do
-      String.trim(workspace) == "" ->
-        {:error, {:invalid_workspace_cwd, :empty_remote_workspace, worker_host}}
-
-      String.contains?(workspace, ["\n", "\r", <<0>>]) ->
-        {:error, {:invalid_workspace_cwd, :invalid_remote_workspace, worker_host, workspace}}
-
-      true ->
-        {:ok, workspace}
-    end
-  end
-
-  defp start_port(workspace, nil) do
+  defp start_port(workspace, nil, worker_environment) do
     executable = System.find_executable("bash")
 
-    if is_nil(executable) do
-      {:error, :bash_not_found}
-    else
-      port =
-        Port.open(
-          {:spawn_executable, String.to_charlist(executable)},
-          [
-            :binary,
-            :exit_status,
-            :stderr_to_stdout,
-            args: [~c"-lc", String.to_charlist(Config.settings!().codex.command)],
-            cd: String.to_charlist(workspace),
-            line: @port_line_bytes
-          ]
-        )
+    cond do
+      is_nil(executable) ->
+        {:error, :bash_not_found}
 
-      {:ok, port}
+      not is_nil(worker_environment) and not git_bash?(executable) ->
+        {:error, {:restricted_worker_requires_git_bash, executable}}
+
+      true ->
+        port = Port.open({:spawn_executable, String.to_charlist(executable)}, port_options(workspace, worker_environment))
+        {:ok, port}
     end
   end
 
-  defp start_port(workspace, worker_host) when is_binary(worker_host) do
+  defp start_port(workspace, worker_host, nil) when is_binary(worker_host) do
     remote_command = remote_launch_command(workspace)
     SSH.start_port(worker_host, remote_command, line: @port_line_bytes)
+  end
+
+  defp start_port(_workspace, worker_host, _worker_environment) when is_binary(worker_host) do
+    {:error, {:restricted_remote_worker_not_supported, worker_host}}
+  end
+
+  defp git_bash?(path) do
+    normalized = path |> Path.expand() |> String.replace("\\", "/") |> String.downcase()
+    String.match?(normalized, ~r{/git/(?:usr/)?bin/bash\.exe$})
+  end
+
+  defp port_options(workspace, nil) do
+    [
+      :binary,
+      :exit_status,
+      :stderr_to_stdout,
+      args: [~c"-lc", String.to_charlist(Config.settings!().codex.command)],
+      cd: String.to_charlist(workspace),
+      line: @port_line_bytes
+    ]
+  end
+
+  defp port_options(workspace, %{port_env: port_env}) do
+    [
+      :binary,
+      :exit_status,
+      :stderr_to_stdout,
+      args: [~c"--noprofile", ~c"--norc", ~c"-c", String.to_charlist(Config.settings!().codex.command)],
+      cd: String.to_charlist(workspace),
+      env: port_env,
+      line: @port_line_bytes
+    ]
   end
 
   defp remote_launch_command(workspace) when is_binary(workspace) do
@@ -270,14 +311,32 @@ defmodule SymphonyElixir.Codex.AppServer do
     Config.codex_runtime_settings(workspace, remote: true)
   end
 
-  defp do_start_session(port, workspace, session_policies) do
+  defp worker_environment(workspace) do
+    settings = Config.settings!()
+
+    if HardIsolation.enabled?(settings) do
+      EnvironmentPolicy.resolve(settings, :worker, workspace)
+    else
+      {:ok, nil}
+    end
+  end
+
+  defp prepare_worker_environment(nil), do: :ok
+  defp prepare_worker_environment(environment), do: EnvironmentPolicy.prepare_clone_local_files(environment)
+
+  defp do_start_session(port, workspace, session_policies, issue) do
     case send_initialize(port) do
-      :ok -> start_thread(port, workspace, session_policies)
+      :ok -> start_thread(port, workspace, session_policies, issue)
       {:error, reason} -> {:error, reason}
     end
   end
 
-  defp start_thread(port, workspace, %{approval_policy: approval_policy, thread_sandbox: thread_sandbox}) do
+  defp start_thread(
+         port,
+         workspace,
+         %{approval_policy: approval_policy, thread_sandbox: thread_sandbox},
+         issue
+       ) do
     send_message(port, %{
       "method" => "thread/start",
       "id" => @thread_start_id,
@@ -285,7 +344,7 @@ defmodule SymphonyElixir.Codex.AppServer do
         "approvalPolicy" => approval_policy,
         "sandbox" => thread_sandbox,
         "cwd" => workspace,
-        "dynamicTools" => DynamicTool.tool_specs()
+        "dynamicTools" => DynamicTool.tool_specs(issue)
       }
     })
 

@@ -3,9 +3,11 @@ defmodule SymphonyElixir.Codex.DynamicTool do
   Executes client-side tool calls requested by Codex app-server turns.
   """
 
-  alias SymphonyElixir.Linear.Client
+  alias SymphonyElixir.{Config, Linear.Client, Tracker}
 
   @linear_graphql_tool "linear_graphql"
+  @linear_create_comment_tool "linear_create_comment"
+  @linear_update_issue_state_tool "linear_update_issue_state"
   @linear_graphql_description """
   Execute a raw GraphQL query or mutation against Linear using Symphony's configured auth.
   """
@@ -25,12 +27,38 @@ defmodule SymphonyElixir.Codex.DynamicTool do
       }
     }
   }
+  @linear_create_comment_input_schema %{
+    "type" => "object",
+    "additionalProperties" => false,
+    "required" => ["body"],
+    "properties" => %{
+      "body" => %{"type" => "string", "minLength" => 1}
+    }
+  }
+  @linear_update_issue_state_input_schema %{
+    "type" => "object",
+    "additionalProperties" => false,
+    "required" => ["state_name"],
+    "properties" => %{
+      "state_name" => %{"type" => "string", "minLength" => 1}
+    }
+  }
 
   @spec execute(String.t() | nil, term(), keyword()) :: map()
   def execute(tool, arguments, opts \\ []) do
     case tool do
       @linear_graphql_tool ->
-        execute_linear_graphql(arguments, opts)
+        if scoped_mutations?() do
+          failure_response(tool_error_payload(:raw_linear_graphql_disabled))
+        else
+          execute_linear_graphql(arguments, opts)
+        end
+
+      @linear_create_comment_tool ->
+        execute_scoped_mutation(:comment, arguments, opts)
+
+      @linear_update_issue_state_tool ->
+        execute_scoped_mutation(:state, arguments, opts)
 
       other ->
         failure_response(%{
@@ -42,16 +70,87 @@ defmodule SymphonyElixir.Codex.DynamicTool do
     end
   end
 
-  @spec tool_specs() :: [map()]
-  def tool_specs do
-    [
-      %{
-        "name" => @linear_graphql_tool,
-        "description" => @linear_graphql_description,
-        "inputSchema" => @linear_graphql_input_schema
-      }
-    ]
+  @spec tool_specs(map() | nil) :: [map()]
+  def tool_specs(issue \\ nil) do
+    if scoped_mutations?() do
+      scoped_tool_specs(issue)
+    else
+      [
+        %{
+          "name" => @linear_graphql_tool,
+          "description" => @linear_graphql_description,
+          "inputSchema" => @linear_graphql_input_schema
+        }
+      ]
+    end
   end
+
+  defp scoped_tool_specs(issue) do
+    if issue_in_mutation_scope?(issue) do
+      [
+        %{
+          "name" => @linear_create_comment_tool,
+          "description" => "Create a comment on the current, project-scoped Linear issue.",
+          "inputSchema" => @linear_create_comment_input_schema
+        },
+        %{
+          "name" => @linear_update_issue_state_tool,
+          "description" => "Update the state of the current, project-scoped Linear issue.",
+          "inputSchema" => @linear_update_issue_state_input_schema
+        }
+      ]
+    else
+      []
+    end
+  end
+
+  defp execute_scoped_mutation(kind, arguments, opts) do
+    issue = Keyword.get(opts, :issue)
+
+    with true <- issue_in_mutation_scope?(issue),
+         {:ok, value} <- mutation_argument(kind, arguments),
+         :ok <- run_scoped_mutation(kind, issue, value) do
+      graphql_response(%{"success" => true})
+    else
+      false -> failure_response(tool_error_payload(:tracker_mutation_project_scope_required))
+      {:error, reason} -> failure_response(tool_error_payload(reason))
+    end
+  end
+
+  defp mutation_argument(:comment, arguments), do: required_string_argument(arguments, "body")
+  defp mutation_argument(:state, arguments), do: required_string_argument(arguments, "state_name")
+
+  defp required_string_argument(arguments, key) when is_map(arguments) do
+    case Map.get(arguments, key) || Map.get(arguments, String.to_atom(key)) do
+      value when is_binary(value) ->
+        case String.trim(value) do
+          "" -> {:error, {:invalid_tool_argument, key}}
+          trimmed -> {:ok, trimmed}
+        end
+
+      _ ->
+        {:error, {:invalid_tool_argument, key}}
+    end
+  end
+
+  defp required_string_argument(_arguments, key), do: {:error, {:invalid_tool_argument, key}}
+
+  defp run_scoped_mutation(:comment, issue, body), do: Tracker.create_comment(issue, body)
+  defp run_scoped_mutation(:state, issue, state_name), do: Tracker.update_issue_state(issue, state_name)
+
+  defp scoped_mutations? do
+    Config.settings!().tracker.mutation_project_allowlist != []
+  end
+
+  defp issue_in_mutation_scope?(%{project_slug: project_slug}) when is_binary(project_slug) do
+    project_slug in Config.settings!().tracker.mutation_project_allowlist
+  end
+
+  defp issue_in_mutation_scope?(%{"project_slug" => project_slug}) when is_binary(project_slug) do
+    project_slug in Config.settings!().tracker.mutation_project_allowlist
+  end
+
+  defp issue_in_mutation_scope?(_issue), do: false
 
   defp execute_linear_graphql(arguments, opts) do
     linear_client = Keyword.get(opts, :linear_client, &Client.graphql/3)
@@ -148,6 +247,14 @@ defmodule SymphonyElixir.Codex.DynamicTool do
     %{
       "error" => %{
         "message" => "`linear_graphql` requires a non-empty `query` string."
+      }
+    }
+  end
+
+  defp tool_error_payload(:raw_linear_graphql_disabled) do
+    %{
+      "error" => %{
+        "message" => "Raw Linear GraphQL is disabled by the tracker project mutation allowlist."
       }
     }
   end

@@ -4,6 +4,7 @@ defmodule SymphonyElixir.Config do
   """
 
   alias SymphonyElixir.Config.Schema
+  alias SymphonyElixir.HardIsolation
   alias SymphonyElixir.Workflow
 
   @default_prompt_template """
@@ -129,7 +130,7 @@ defmodule SymphonyElixir.Config do
         {:error, :missing_linear_project_slug}
 
       true ->
-        :ok
+        HardIsolation.validate_settings(settings)
     end
   end
 
