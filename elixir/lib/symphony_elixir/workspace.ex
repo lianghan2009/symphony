@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Workspace do
   """
 
   require Logger
-  alias SymphonyElixir.{Config, HardIsolation, HookRunner, PathSafety, SSH}
+  alias SymphonyElixir.{Config, HardIsolation, HookRunner, PathSafety, Redaction, SSH}
 
   @remote_workspace_marker "__SYMPHONY_WORKSPACE__"
 
@@ -13,6 +13,12 @@ defmodule SymphonyElixir.Workspace do
   @spec create_for_issue(map() | String.t() | nil, worker_host()) ::
           {:ok, Path.t()} | {:error, term()}
   def create_for_issue(issue_or_identifier, worker_host \\ nil) do
+    with :ok <- Config.runtime_admission() do
+      do_create_for_issue(issue_or_identifier, worker_host)
+    end
+  end
+
+  defp do_create_for_issue(issue_or_identifier, worker_host) do
     issue_context = issue_context(issue_or_identifier)
 
     try do
@@ -32,6 +38,17 @@ defmodule SymphonyElixir.Workspace do
   end
 
   defp ensure_workspace(workspace, nil) do
+    if HardIsolation.enabled?(Config.settings!()) do
+      ensure_hard_isolation_workspace(workspace)
+    else
+      ensure_legacy_workspace(workspace)
+    end
+  end
+
+  defp ensure_workspace(workspace, worker_host) when is_binary(worker_host),
+    do: ensure_remote_workspace(workspace, worker_host)
+
+  defp ensure_legacy_workspace(workspace) do
     cond do
       File.dir?(workspace) ->
         {:ok, workspace, false}
@@ -45,7 +62,23 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  defp ensure_workspace(workspace, worker_host) when is_binary(worker_host) do
+  defp ensure_hard_isolation_workspace(workspace) do
+    cond do
+      File.dir?(workspace) ->
+        {:ok, workspace, false}
+
+      File.exists?(workspace) ->
+        {:error, {:hard_isolation_workspace_path_occupied, workspace}}
+
+      true ->
+        with :ok <- File.mkdir(workspace),
+             :ok <- validate_workspace_path(workspace, nil) do
+          {:ok, workspace, true}
+        end
+    end
+  end
+
+  defp ensure_remote_workspace(workspace, worker_host) do
     script =
       [
         "set -eu",
@@ -71,7 +104,7 @@ defmodule SymphonyElixir.Workspace do
         parse_remote_workspace_output(output)
 
       {:ok, {output, status}} ->
-        {:error, {:workspace_prepare_failed, worker_host, status, output}}
+        {:error, {:workspace_prepare_failed, worker_host, status, Redaction.redact(output)}}
 
       {:error, reason} ->
         {:error, reason}
@@ -89,6 +122,22 @@ defmodule SymphonyElixir.Workspace do
 
   @spec remove(Path.t(), worker_host()) :: {:ok, [String.t()]} | {:error, term(), String.t()}
   def remove(workspace, nil) do
+    case Config.runtime_admission() do
+      :ok -> do_remove_local(workspace)
+      {:error, reason} -> {:error, {:runtime_admission_refused, reason}, ""}
+    end
+  end
+
+  def remove(workspace, worker_host) when is_binary(worker_host) do
+    with :ok <- Config.runtime_admission(),
+         :ok <- reject_hard_isolation_remote(worker_host) do
+      do_remove_remote(workspace, worker_host)
+    else
+      {:error, reason} -> {:error, {:runtime_admission_refused, reason}, ""}
+    end
+  end
+
+  defp do_remove_local(workspace) do
     case File.exists?(workspace) do
       true ->
         if HardIsolation.enabled?(Config.settings!()) do
@@ -105,11 +154,11 @@ defmodule SymphonyElixir.Workspace do
         end
 
       false ->
-        File.rm_rf(workspace)
+        {:ok, []}
     end
   end
 
-  def remove(workspace, worker_host) when is_binary(worker_host) do
+  defp do_remove_remote(workspace, worker_host) do
     maybe_run_before_remove_hook(workspace, worker_host)
 
     script =
@@ -124,7 +173,7 @@ defmodule SymphonyElixir.Workspace do
         {:ok, []}
 
       {:ok, {output, status}} ->
-        {:error, {:workspace_remove_failed, worker_host, status, output}, ""}
+        {:error, {:workspace_remove_failed, worker_host, status, Redaction.redact(output)}, ""}
 
       {:error, reason} ->
         {:error, reason, ""}
@@ -137,7 +186,7 @@ defmodule SymphonyElixir.Workspace do
          :ok <- maybe_run_before_remove_hook(workspace, nil),
          :ok <- validate_workspace_path(workspace, nil),
          {:ok, ^identity_before_hook} <- PathSafety.identity(workspace) do
-      File.rm_rf(workspace)
+      {:error, {:hard_isolation_manual_cleanup_required, workspace}, ""}
     else
       {:ok, changed_identity} ->
         {:error, {:workspace_identity_changed_before_delete, changed_identity}, ""}
@@ -147,11 +196,18 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
-  @spec remove_issue_workspaces(term()) :: :ok
+  @spec remove_issue_workspaces(term()) :: :ok | {:error, term()}
   def remove_issue_workspaces(identifier), do: remove_issue_workspaces(identifier, nil)
 
-  @spec remove_issue_workspaces(term(), worker_host()) :: :ok
-  def remove_issue_workspaces(identifier, worker_host) when is_binary(identifier) and is_binary(worker_host) do
+  @spec remove_issue_workspaces(term(), worker_host()) :: :ok | {:error, term()}
+  def remove_issue_workspaces(identifier, worker_host) do
+    with :ok <- Config.runtime_admission() do
+      do_remove_issue_workspaces(identifier, worker_host)
+    end
+  end
+
+  defp do_remove_issue_workspaces(identifier, worker_host)
+       when is_binary(identifier) and is_binary(worker_host) do
     safe_id = safe_identifier(identifier)
 
     case workspace_path_for_issue(safe_id, worker_host) do
@@ -162,7 +218,7 @@ defmodule SymphonyElixir.Workspace do
     :ok
   end
 
-  def remove_issue_workspaces(identifier, nil) when is_binary(identifier) do
+  defp do_remove_issue_workspaces(identifier, nil) when is_binary(identifier) do
     safe_id = safe_identifier(identifier)
 
     case Config.settings!().worker.ssh_hosts do
@@ -173,43 +229,70 @@ defmodule SymphonyElixir.Workspace do
         end
 
       worker_hosts ->
-        Enum.each(worker_hosts, &remove_issue_workspaces(identifier, &1))
+        Enum.each(worker_hosts, &do_remove_issue_workspaces(identifier, &1))
     end
 
     :ok
   end
 
-  def remove_issue_workspaces(_identifier, _worker_host) do
+  defp do_remove_issue_workspaces(_identifier, _worker_host) do
     :ok
   end
 
   @spec run_before_run_hook(Path.t(), map() | String.t() | nil, worker_host()) ::
           :ok | {:error, term()}
   def run_before_run_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace) do
-    issue_context = issue_context(issue_or_identifier)
-    hooks = Config.settings!().hooks
-
-    case hooks.before_run do
-      nil ->
-        :ok
-
-      command ->
-        run_hook(command, workspace, issue_context, "before_run", worker_host)
+    with :ok <- Config.runtime_admission() do
+      do_run_before_run_hook(workspace, issue_or_identifier, worker_host)
     end
   end
 
-  @spec run_after_run_hook(Path.t(), map() | String.t() | nil, worker_host()) :: :ok
+  defp do_run_before_run_hook(workspace, issue_or_identifier, worker_host) do
+    with :ok <- reject_hard_isolation_remote(worker_host) do
+      issue_context = issue_context(issue_or_identifier)
+      hooks = Config.settings!().hooks
+
+      case hooks.before_run do
+        nil ->
+          :ok
+
+        command ->
+          run_hook(command, workspace, issue_context, "before_run", worker_host)
+      end
+    end
+  end
+
+  @spec run_after_run_hook(Path.t(), map() | String.t() | nil, worker_host()) ::
+          :ok | {:error, term()}
   def run_after_run_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace) do
-    issue_context = issue_context(issue_or_identifier)
-    hooks = Config.settings!().hooks
+    with :ok <- Config.runtime_admission() do
+      do_run_after_run_hook(workspace, issue_or_identifier, worker_host)
+    end
+  end
 
-    case hooks.after_run do
-      nil ->
-        :ok
+  defp do_run_after_run_hook(workspace, issue_or_identifier, worker_host) do
+    with :ok <- reject_hard_isolation_remote(worker_host) do
+      issue_context = issue_context(issue_or_identifier)
+      hooks = Config.settings!().hooks
 
-      command ->
-        run_hook(command, workspace, issue_context, "after_run", worker_host)
-        |> ignore_hook_failure()
+      case hooks.after_run do
+        nil ->
+          :ok
+
+        command ->
+          run_hook(command, workspace, issue_context, "after_run", worker_host)
+          |> ignore_hook_failure()
+      end
+    end
+  end
+
+  defp reject_hard_isolation_remote(nil), do: :ok
+
+  defp reject_hard_isolation_remote(worker_host) when is_binary(worker_host) do
+    if HardIsolation.enabled?(Config.settings!()) do
+      {:error, {:restricted_remote_worker_not_supported, worker_host}}
+    else
+      :ok
     end
   end
 
@@ -382,11 +465,11 @@ defmodule SymphonyElixir.Workspace do
 
     Logger.warning("Workspace hook failed hook=#{hook_name} #{issue_log_context(issue_context)} workspace=#{workspace} status=#{status} output=#{inspect(sanitized_output)}")
 
-    {:error, {:workspace_hook_failed, hook_name, status, output}}
+    {:error, {:workspace_hook_failed, hook_name, status, Redaction.redact(sanitized_output)}}
   end
 
   defp sanitize_hook_output_for_log(output, max_bytes \\ 2_048) do
-    binary_output = IO.iodata_to_binary(output)
+    binary_output = output |> IO.iodata_to_binary() |> Redaction.redact()
 
     case byte_size(binary_output) <= max_bytes do
       true ->

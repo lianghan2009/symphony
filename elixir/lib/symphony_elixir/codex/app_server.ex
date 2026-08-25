@@ -4,7 +4,16 @@ defmodule SymphonyElixir.Codex.AppServer do
   """
 
   require Logger
-  alias SymphonyElixir.{Codex.DynamicTool, Config, EnvironmentPolicy, HardIsolation, PathSafety, SSH}
+
+  alias SymphonyElixir.{
+    Codex.DynamicTool,
+    Config,
+    EnvironmentPolicy,
+    HardIsolation,
+    PathSafety,
+    Redaction,
+    SSH
+  }
 
   @initialize_id 1
   @thread_start_id 2
@@ -12,14 +21,17 @@ defmodule SymphonyElixir.Codex.AppServer do
   @port_line_bytes 1_048_576
   @max_stream_log_bytes 1_000
   @non_interactive_tool_input_answer "This is a non-interactive session. Operator input is unavailable."
+  @session_guard_namespace {__MODULE__, :session_guard}
 
   @type session :: %{
           port: port(),
+          guard_ref: reference(),
           metadata: map(),
           approval_policy: String.t() | map(),
           auto_approve_requests: boolean(),
-          thread_sandbox: String.t(),
-          turn_sandbox_policy: map(),
+          thread_sandbox: String.t() | nil,
+          turn_sandbox_policy: map() | nil,
+          permission_profile: map() | nil,
           thread_id: String.t(),
           workspace: Path.t(),
           worker_host: String.t() | nil
@@ -41,7 +53,8 @@ defmodule SymphonyElixir.Codex.AppServer do
     worker_host = Keyword.get(opts, :worker_host)
     issue = Keyword.get(opts, :issue)
 
-    with {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
+    with :ok <- Config.runtime_admission(),
+         {:ok, expanded_workspace} <- validate_workspace_cwd(workspace, worker_host),
          {:ok, session_policies} <- session_policies(expanded_workspace, worker_host),
          {:ok, worker_environment} <- worker_environment(expanded_workspace),
          :ok <- prepare_worker_environment(worker_environment),
@@ -49,18 +62,22 @@ defmodule SymphonyElixir.Codex.AppServer do
       metadata = port_metadata(port, worker_host)
 
       with {:ok, thread_id} <- do_start_session(port, expanded_workspace, session_policies, issue) do
-        {:ok,
-         %{
-           port: port,
-           metadata: metadata,
-           approval_policy: session_policies.approval_policy,
-           auto_approve_requests: session_policies.approval_policy == "never",
-           thread_sandbox: session_policies.thread_sandbox,
-           turn_sandbox_policy: session_policies.turn_sandbox_policy,
-           thread_id: thread_id,
-           workspace: expanded_workspace,
-           worker_host: worker_host
-         }}
+        session = %{
+          port: port,
+          guard_ref: make_ref(),
+          metadata: metadata,
+          approval_policy: session_policies.approval_policy,
+          auto_approve_requests: auto_approve_requests?(session_policies),
+          thread_sandbox: session_policies.thread_sandbox,
+          turn_sandbox_policy: session_policies.turn_sandbox_policy,
+          permission_profile: session_policies.permission_profile,
+          thread_id: thread_id,
+          workspace: expanded_workspace,
+          worker_host: worker_host
+        }
+
+        register_session(session, issue)
+        {:ok, session}
       else
         {:error, reason} ->
           stop_port(port)
@@ -70,20 +87,28 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   @spec run_turn(session(), String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
-  def run_turn(
-        %{
-          port: port,
-          metadata: metadata,
-          approval_policy: approval_policy,
-          auto_approve_requests: auto_approve_requests,
-          turn_sandbox_policy: turn_sandbox_policy,
-          thread_id: thread_id,
-          workspace: workspace
-        },
-        prompt,
-        issue,
-        opts \\ []
-      ) do
+  def run_turn(session, prompt, issue, opts \\ []) do
+    with :ok <- Config.runtime_admission(),
+         :ok <- validate_registered_session(session, issue) do
+      do_run_turn(session, prompt, issue, opts)
+    end
+  end
+
+  defp do_run_turn(
+         %{
+           port: port,
+           metadata: metadata,
+           approval_policy: approval_policy,
+           auto_approve_requests: auto_approve_requests,
+           turn_sandbox_policy: turn_sandbox_policy,
+           permission_profile: permission_profile,
+           thread_id: thread_id,
+           workspace: workspace
+         },
+         prompt,
+         issue,
+         opts
+       ) do
     on_message = Keyword.get(opts, :on_message, &default_on_message/1)
 
     tool_executor =
@@ -91,7 +116,16 @@ defmodule SymphonyElixir.Codex.AppServer do
         DynamicTool.execute(tool, arguments, issue: issue)
       end)
 
-    case start_turn(port, thread_id, prompt, issue, workspace, approval_policy, turn_sandbox_policy) do
+    case start_turn(
+           port,
+           thread_id,
+           prompt,
+           issue,
+           workspace,
+           approval_policy,
+           turn_sandbox_policy,
+           permission_profile
+         ) do
       {:ok, turn_id} ->
         session_id = "#{thread_id}-#{turn_id}"
         Logger.info("Codex session started for #{issue_context(issue)} session_id=#{session_id}")
@@ -120,32 +154,110 @@ defmodule SymphonyElixir.Codex.AppServer do
              }}
 
           {:error, reason} ->
-            Logger.warning("Codex session ended with error for #{issue_context(issue)} session_id=#{session_id}: #{inspect(reason)}")
+            redacted_reason = Redaction.redact(reason)
+
+            Logger.warning("Codex session ended with error for #{issue_context(issue)} session_id=#{session_id}: #{inspect(redacted_reason)}")
 
             emit_message(
               on_message,
               :turn_ended_with_error,
               %{
                 session_id: session_id,
-                reason: reason
+                reason: redacted_reason
               },
               metadata
             )
 
-            {:error, reason}
+            {:error, redacted_reason}
         end
 
       {:error, reason} ->
-        Logger.error("Codex session failed for #{issue_context(issue)}: #{inspect(reason)}")
-        emit_message(on_message, :startup_failed, %{reason: reason}, metadata)
-        {:error, reason}
+        redacted_reason = Redaction.redact(reason)
+        Logger.error("Codex session failed for #{issue_context(issue)}: #{inspect(redacted_reason)}")
+        emit_message(on_message, :startup_failed, %{reason: redacted_reason}, metadata)
+        {:error, redacted_reason}
     end
   end
 
   @spec stop_session(session()) :: :ok
-  def stop_session(%{port: port}) when is_port(port) do
+  def stop_session(%{port: port} = session) when is_port(port) do
+    unregister_session(session)
     stop_port(port)
   end
+
+  defp register_session(%{guard_ref: guard_ref} = session, issue) when is_reference(guard_ref) do
+    Process.put({@session_guard_namespace, guard_ref}, session_security_snapshot(session, issue))
+    :ok
+  end
+
+  defp unregister_session(%{guard_ref: guard_ref}) when is_reference(guard_ref) do
+    Process.delete({@session_guard_namespace, guard_ref})
+    :ok
+  end
+
+  defp unregister_session(_session), do: :ok
+
+  defp validate_registered_session(
+         %{guard_ref: guard_ref, port: port, workspace: workspace, worker_host: worker_host} = session,
+         issue
+       )
+       when is_reference(guard_ref) and is_port(port) and is_binary(workspace) do
+    expected = Process.get({@session_guard_namespace, guard_ref})
+    actual = session_security_snapshot(session, issue)
+
+    with true <- is_map(expected) || {:error, :unregistered_codex_session},
+         true <- expected == actual || {:error, :codex_session_security_binding_changed},
+         true <- not is_nil(Port.info(port)) || {:error, :codex_session_port_closed},
+         {:ok, canonical_workspace} <- validate_workspace_cwd(workspace, worker_host),
+         true <- canonical_workspace == workspace || {:error, :codex_session_workspace_changed},
+         {:ok, current_policies} <- session_policies(workspace, worker_host),
+         true <-
+           session_policy_snapshot(current_policies) == session_policy_snapshot(session) ||
+             {:error, :codex_session_policy_changed},
+         {:ok, worker_environment} <- worker_environment(workspace),
+         :ok <- prepare_worker_environment(worker_environment) do
+      :ok
+    else
+      {:error, reason} -> {:error, {:codex_session_revalidation_failed, reason}}
+      false -> {:error, {:codex_session_revalidation_failed, :validation_failed}}
+    end
+  end
+
+  defp validate_registered_session(_session, _issue),
+    do: {:error, {:codex_session_revalidation_failed, :invalid_session_shape}}
+
+  defp session_security_snapshot(session, issue) do
+    %{
+      port: Map.get(session, :port),
+      metadata: Map.get(session, :metadata),
+      thread_id: Map.get(session, :thread_id),
+      workspace: Map.get(session, :workspace),
+      worker_host: Map.get(session, :worker_host),
+      issue_identifier: issue_identifier(issue),
+      policies: session_policy_snapshot(session)
+    }
+  end
+
+  defp session_policy_snapshot(policies) do
+    auto_approve_requests =
+      if Map.has_key?(policies, :auto_approve_requests) do
+        Map.get(policies, :auto_approve_requests)
+      else
+        auto_approve_requests?(policies)
+      end
+
+    %{
+      approval_policy: Map.get(policies, :approval_policy),
+      auto_approve_requests: auto_approve_requests,
+      thread_sandbox: Map.get(policies, :thread_sandbox),
+      turn_sandbox_policy: Map.get(policies, :turn_sandbox_policy),
+      permission_profile: Map.get(policies, :permission_profile)
+    }
+  end
+
+  defp issue_identifier(%{identifier: identifier}), do: identifier
+  defp issue_identifier(%{"identifier" => identifier}), do: identifier
+  defp issue_identifier(_issue), do: nil
 
   defp validate_workspace_cwd(workspace, nil) when is_binary(workspace) do
     settings = Config.settings!()
@@ -202,19 +314,28 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp start_port(workspace, nil, worker_environment) do
+  defp start_port(workspace, nil, nil) do
     executable = System.find_executable("bash")
 
-    cond do
-      is_nil(executable) ->
+    case executable do
+      nil ->
         {:error, :bash_not_found}
 
-      not is_nil(worker_environment) and not git_bash?(executable) ->
-        {:error, {:restricted_worker_requires_git_bash, executable}}
-
-      true ->
-        port = Port.open({:spawn_executable, String.to_charlist(executable)}, port_options(workspace, worker_environment))
+      path ->
+        port = Port.open({:spawn_executable, String.to_charlist(path)}, port_options(workspace, nil))
         {:ok, port}
+    end
+  end
+
+  defp start_port(workspace, nil, worker_environment) when is_map(worker_environment) do
+    with {:ok, executable} <- EnvironmentPolicy.locked_codex_binary(worker_environment) do
+      port =
+        Port.open(
+          {:spawn_executable, String.to_charlist(executable)},
+          restricted_port_options(workspace, worker_environment)
+        )
+
+      {:ok, port}
     end
   end
 
@@ -225,11 +346,6 @@ defmodule SymphonyElixir.Codex.AppServer do
 
   defp start_port(_workspace, worker_host, _worker_environment) when is_binary(worker_host) do
     {:error, {:restricted_remote_worker_not_supported, worker_host}}
-  end
-
-  defp git_bash?(path) do
-    normalized = path |> Path.expand() |> String.replace("\\", "/") |> String.downcase()
-    String.match?(normalized, ~r{/git/(?:usr/)?bin/bash\.exe$})
   end
 
   defp port_options(workspace, nil) do
@@ -243,12 +359,12 @@ defmodule SymphonyElixir.Codex.AppServer do
     ]
   end
 
-  defp port_options(workspace, %{port_env: port_env}) do
+  defp restricted_port_options(workspace, %{port_env: port_env}) do
     [
       :binary,
       :exit_status,
       :stderr_to_stdout,
-      args: [~c"--noprofile", ~c"--norc", ~c"-c", String.to_charlist(Config.settings!().codex.command)],
+      args: [~c"app-server"],
       cd: String.to_charlist(workspace),
       env: port_env,
       line: @port_line_bytes
@@ -334,18 +450,13 @@ defmodule SymphonyElixir.Codex.AppServer do
   defp start_thread(
          port,
          workspace,
-         %{approval_policy: approval_policy, thread_sandbox: thread_sandbox},
+         session_policies,
          issue
        ) do
     send_message(port, %{
       "method" => "thread/start",
       "id" => @thread_start_id,
-      "params" => %{
-        "approvalPolicy" => approval_policy,
-        "sandbox" => thread_sandbox,
-        "cwd" => workspace,
-        "dynamicTools" => DynamicTool.tool_specs(issue)
-      }
+      "params" => thread_start_params(workspace, session_policies, issue)
     })
 
     case await_response(port, @thread_start_id) do
@@ -360,28 +471,87 @@ defmodule SymphonyElixir.Codex.AppServer do
     end
   end
 
-  defp start_turn(port, thread_id, prompt, issue, workspace, approval_policy, turn_sandbox_policy) do
+  defp start_turn(
+         port,
+         thread_id,
+         prompt,
+         issue,
+         workspace,
+         approval_policy,
+         turn_sandbox_policy,
+         permission_profile
+       ) do
     send_message(port, %{
       "method" => "turn/start",
       "id" => @turn_start_id,
-      "params" => %{
-        "threadId" => thread_id,
-        "input" => [
-          %{
-            "type" => "text",
-            "text" => prompt
-          }
-        ],
-        "cwd" => workspace,
-        "title" => "#{issue.identifier}: #{issue.title}",
-        "approvalPolicy" => approval_policy,
-        "sandboxPolicy" => turn_sandbox_policy
-      }
+      "params" =>
+        turn_start_params(
+          thread_id,
+          prompt,
+          issue,
+          workspace,
+          approval_policy,
+          turn_sandbox_policy,
+          permission_profile
+        )
     })
 
     case await_response(port, @turn_start_id) do
       {:ok, %{"turn" => %{"id" => turn_id}}} -> {:ok, turn_id}
       other -> other
+    end
+  end
+
+  @doc false
+  @spec thread_start_params(Path.t(), map(), map()) :: map()
+  def thread_start_params(workspace, session_policies, issue) do
+    base = %{
+      "approvalPolicy" => session_policies.approval_policy,
+      "cwd" => workspace,
+      "dynamicTools" => DynamicTool.tool_specs(issue)
+    }
+
+    case session_policies.permission_profile do
+      %{"id" => profile_id} when is_binary(profile_id) ->
+        Map.put(base, "permissions", profile_id)
+
+      nil ->
+        Map.put(base, "sandbox", session_policies.thread_sandbox)
+    end
+  end
+
+  @doc false
+  @spec auto_approve_requests?(map()) :: boolean()
+  def auto_approve_requests?(session_policies) when is_map(session_policies) do
+    is_nil(Map.get(session_policies, :permission_profile)) and
+      Map.get(session_policies, :approval_policy) == "never"
+  end
+
+  @doc false
+  @spec turn_start_params(String.t(), String.t(), map(), Path.t(), String.t() | map(), map() | nil, map() | nil) :: map()
+  def turn_start_params(
+        thread_id,
+        prompt,
+        issue,
+        workspace,
+        approval_policy,
+        turn_sandbox_policy,
+        permission_profile
+      ) do
+    base = %{
+      "threadId" => thread_id,
+      "input" => [%{"type" => "text", "text" => prompt}],
+      "cwd" => workspace,
+      "title" => "#{issue.identifier}: #{issue.title}",
+      "approvalPolicy" => approval_policy
+    }
+
+    case permission_profile do
+      %{"id" => profile_id} when is_binary(profile_id) ->
+        Map.put(base, "permissions", profile_id)
+
+      nil ->
+        Map.put(base, "sandboxPolicy", turn_sandbox_policy)
     end
   end
 
@@ -602,6 +772,19 @@ defmodule SymphonyElixir.Codex.AppServer do
       metadata,
       auto_approve_requests
     )
+  end
+
+  defp maybe_handle_approval_request(
+         _port,
+         "item/permissions/requestApproval",
+         %{"id" => _id},
+         _payload_string,
+         _on_message,
+         _metadata,
+         _tool_executor,
+         _auto_approve_requests
+       ) do
+    :approval_required
   end
 
   defp maybe_handle_approval_request(
@@ -1004,16 +1187,16 @@ defmodule SymphonyElixir.Codex.AppServer do
 
     case Jason.decode(payload) do
       {:ok, %{"id" => ^request_id, "error" => error}} ->
-        {:error, {:response_error, error}}
+        {:error, {:response_error, Redaction.redact(error)}}
 
       {:ok, %{"id" => ^request_id, "result" => result}} ->
         {:ok, result}
 
       {:ok, %{"id" => ^request_id} = response_payload} ->
-        {:error, {:response_error, response_payload}}
+        {:error, {:response_error, Redaction.redact(response_payload)}}
 
       {:ok, %{} = other} ->
-        Logger.debug("Ignoring message while waiting for response: #{inspect(other)}")
+        Logger.debug("Ignoring message while waiting for response: #{inspect(Redaction.redact(other))}")
         with_timeout_response(port, request_id, timeout_ms, "")
 
       {:error, _} ->
@@ -1028,6 +1211,7 @@ defmodule SymphonyElixir.Codex.AppServer do
       |> to_string()
       |> String.trim()
       |> String.slice(0, @max_stream_log_bytes)
+      |> Redaction.redact()
 
     if text != "" do
       if String.match?(text, ~r/\b(error|warn|warning|failed|fatal|panic|exception)\b/i) do
@@ -1066,7 +1250,13 @@ defmodule SymphonyElixir.Codex.AppServer do
   end
 
   defp emit_message(on_message, event, details, metadata) when is_function(on_message, 1) do
-    message = metadata |> Map.merge(details) |> Map.put(:event, event) |> Map.put(:timestamp, DateTime.utc_now())
+    message =
+      metadata
+      |> Map.merge(details)
+      |> Map.put(:event, event)
+      |> Map.put(:timestamp, DateTime.utc_now())
+      |> Redaction.redact()
+
     on_message.(message)
   end
 

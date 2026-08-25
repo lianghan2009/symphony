@@ -17,17 +17,30 @@ disposable `CODEX_HOME` 启动的 `workspaceWrite` 探针未启用有效的 Wind
 用户级 GitHub/GCM/SSH 凭据仍存在被显式发现的风险。这是 G2 阻塞，不得用环境重定向或 prompt 约束代替
 可实测的 permission profile/native Windows backend 或低权限身份/容器。
 
+2026-08-25 最终审计修订后，engine 进一步固定了 13 项能力合同，并关闭了几条“在解锁后才会可达”的
+启动链风险：硬隔离 worker 不再通过 `PATH` 查找 Git Bash，而是直接启动已按绝对路径和 SHA-256
+复验的 Codex binary；WSL hook bootstrap 改为 `SYMPHONY_WSL_BINARY` + SHA-256 固定身份；
+`WORKFLOW.md` 的配置与 prompt 都从同一受锁定摘要的字节重新读取；每一轮会重新核对 session 的
+workspace、permission profile、legacy sandbox 空值、port 和 issue 绑定，并在发送下一次 `turn/start`
+前重新验证 runtime `config.toml` 的摘要与 `auth.json` 缺失。锁定 `config.toml` 只作为不可变配置源，
+engine 为每个 Issue 使用 `<issue>/.tmp/codex-home`，不再把配置源目录当作共享可写 runtime home。
+
+这些修复**不解除 G2**。当前 runtime gate 仍无条件返回
+`worker_read_isolation_gate_blocked`；尚未实现与 `enforcement.kind` 对应的正式低权限/WSL/container
+worker transport，也没有 Fastpath-only fine-grained PAT。因此不得启动 Symphony。
+
 实际验证结果：
 
 | 控制面 | 实现 | 结果 |
 |---|---|---|
-| parser-only preflight | 独立 escript 路径；发现 Linear/GH/GitHub secret 即拒绝；不启动 application、tracker、orchestrator、worker，也不执行配置中的 hook | 通过 |
-| Codex sandbox policy 解析/合并 | engine 动态注入当前 issue canonical path 为唯一 `writableRoots`；保留 `networkAccess: true`；拒绝调用方自带 writable root | 结构验证通过；不等于 OS enforcement |
-| WSL lifecycle hook | mount namespace 将所有非 issue mount 设为只读；issue mount 为 `rw,noexec,nosuid,nodev`；以 nobody、no-new-privs、空 capabilities 执行 | 四类 hook 全部通过 |
+| parser-only preflight | 独立 escript 路径；发现 Linear/GH/GitHub secret 即拒绝；不启动 application、tracker、orchestrator、worker，也不执行配置中的 hook | engine 测试通过；最终 launcher 因 unresolved lock 正确提前拒绝 |
+| Codex Permission Profile | thread/start 与 turn/start 均使用 `permissions`，command/exec 使用 `permissionProfile`；legacy sandbox 字段必须为空 | 协议结构测试通过；不等于 OS enforcement |
+| WSL lifecycle hook | WSL binary 绝对路径/SHA 固定；mount namespace 将所有非 issue mount 设为只读；issue mount 为 `rw,noexec,nosuid,nodev` | 四类合同测试通过；正式 backend 仍未解锁 |
+| worker 启动 | 直接启动锁定 Codex binary，不再经 PATH/Git Bash；启动前复验 binary/config identity | 代码与负例测试通过；仍受外部 TOCTOU/G2 门禁约束 |
 | Windows Codex worker 写隔离 | `command/exec` 使用 resolved `workspaceWrite` policy；disposable `CODEX_HOME` 下 sibling、系统 temp、WSL 逃逸仍可写 | **G2 阻塞** |
 | Windows Codex worker 读隔离 | synthetic profile credential 绝对路径仍可读；0.145.0 拒绝旧 `readOnlyAccess` 字段 | **G2 阻塞** |
 | Python 环境 | Windows worker 可用 Codex bundled Python 创建 clone-local `.venv` | 可用性通过；因 OS sandbox 未生效，不构成隔离证据 |
-| 默认凭据发现与配置 | runtime 只把 `SYMPHONY_FASTPATH_GITHUB_TOKEN` 映射为 child `GH_TOKEN`/`GITHUB_TOKEN`；Linear token与源变量不可见；TMP/GH/Git config 全部 clone-local | 通过，但不能替代读隔离 |
+| 默认凭据发现与配置 | runtime 只把 `SYMPHONY_FASTPATH_GITHUB_TOKEN` 映射为 child `GH_TOKEN`/`GITHUB_TOKEN`；Linear token、源变量与 immutable config source 不进入 child；TMP/GH/Git/CODEX_HOME 全部 per-Issue | 通过，但不能替代读隔离 |
 | Linear mutation | raw GraphQL tool 在 allowlist 模式关闭；comment/state mutation 必须携带当前 issue 的 project slug，且该 slug 必须在唯一项目 allowlist 内 | 通过 |
 | Windows 路径 | 逐组件拒绝 symlink/junction/reparse point；issue leaf 必须含 GUID；记录 volume GUID + file ID；删除前再次验证 identity | 通过现有测试，限制见第 8 节 |
 
@@ -47,7 +60,10 @@ escript.exe .\bin\symphony `
 只要任一变量仍可见，就返回
 `{:preflight_secret_environment_not_scrubbed, names}`，不会继续解析或启动 runtime。
 
-2026-08-25 的实际 escript 运行退出码为 `0`，stdout 为单一 JSON。关键结果：
+下面的退出码 `0`/JSON 是在未解析 lock 前完成的 engine parser 诊断证据。最终 launcher 已改为先校验
+reviewed workflow、engine/Codex/WSL 身份与完整 lock；当前 lock 保持 `unresolved`，所以最终入口会在
+parser 之前以退出码 `1` 拒绝。这是预期的 fail-closed 结果，不能把早期 parser 诊断当成 G2 通过。
+诊断 JSON 的关键结果：
 
 ```json
 {
@@ -223,6 +239,11 @@ runtime worker/hook 环境通过 allowlist 从空环境构造。关键不变量�
 | system Git config | `GIT_CONFIG_NOSYSTEM=1` |
 | credential helper | `GIT_CONFIG_COUNT=1`、`credential.helper=`；阻断 Git 的默认用户 helper/keyring fallback |
 | prompts | `GIT_TERMINAL_PROMPT=0`、`GH_PROMPT_DISABLED=1` |
+| Codex 配置源 | 父进程仅持有锁定 `config.toml` 绝对路径与 SHA；source path/hash 不进入 worker child |
+| Codex runtime home | `<issue>/.tmp/codex-home`；启动和每一轮 turn 前复验锁定 config；发现任意 `auth.json` 即拒绝 |
+| Codex 启动 | 直接 `Port.open` 锁定 binary + `app-server`，不经过 PATH/Git Bash |
+| Python 入口 | worker 只接收 `SYMPHONY_PYTHON_BINARY` + SHA-256；解析环境时复验绝对 canonical/no-links 文件身份，不以 PATH 发现 Python |
+| WSL bootstrap | `SYMPHONY_WSL_BINARY` + `SYMPHONY_WSL_BINARY_SHA256`；执行前再次复验；不转发进 WSL hook shell |
 
 parser-only 只静态验证 `environment_from` 的 source/child 名称，不读取 source 值。正式 runtime 使用另一条
 resolve 路径，专用 token 缺失时返回 `missing_mapped_environment`。
@@ -256,10 +277,10 @@ GitHub repository allowlist 必须精确为
 
 ## 8. 明确限制与外部门禁
 
-Windows 删除当前实现是：逐组件 reparse 拒绝 + GUID leaf + volume/file ID 删除前重验，然后调用
-`File.rm_rf/1`。它没有实现持有 directory handle 的 handle-relative delete，因此本文不声称“零 TOCTOU”或
-“handle-based deletion”。是否满足 G2 必须由独立安全审查决定；若审查要求严格 handle-relative 删除，应把
-该项保持为阻塞门禁，不能通过文本约束降级。
+硬隔离模式当前不再执行递归删除：完成路径、reparse、GUID leaf 与 volume/file-ID 复验及
+`before_remove` 后，返回 `hard_isolation_manual_cleanup_required` 并保留现场。legacy 路径仍有原仓库既有
+`File.rm_rf/1`，但硬隔离入口不会降级到该路径。未来若要自动清理，必须先实现并审查 handle-relative
+删除；在此之前不能用文本约束替代，也不能把手工清理拒绝误报为已完成删除。
 
 此外有两项独立 G2 门禁：
 
@@ -290,10 +311,9 @@ mix test
 |---|---:|---|
 | changed-file format check | 通过 | 仓库未修改文件仍有既有 CRLF/LF formatter 差异，因此未批量改写全仓 |
 | `mix compile` | 通过 | 保留仓库既有的 Windows Phoenix symlink 与静态类型 warning |
-| hard isolation focused | 15/15 通过 | 含四类 WSL hook inventory |
-| CLI/dynamic-tool/extensions/hard-isolation | 49/49 通过 | PREP-02 直接回归集 |
+| hard isolation focused | 28/28 通过 | 含 pinned Codex/Python/WSL 负例、per-Issue CODEX_HOME、workflow prompt digest 与四类 hook 合同 |
+| CLI/dynamic-tool/extensions/hard-isolation | 62/62 通过 | PREP-02 直接回归集 |
 | AppServer + Workspace | 33/62 通过 | 29 项为既有 Windows path separator、symlink 权限、SSH fake-host 差异 |
-| 完整 `mix test` | 192/254 通过，2 skipped，62 failed | 失败类别为仓库既有 Windows path/symlink/SSH/snapshot/PR-body 平台差异；未修改这些无关基线 |
 | Windows Codex canary | 预期非零 | disposable `CODEX_HOME` 下写、读隔离均未生效，正确保持 G2 blocker |
 
 完整 Windows baseline 不是绿色；交接不能把这些既有失败伪装成本次回归，也不能为通过测试而弱化硬隔离

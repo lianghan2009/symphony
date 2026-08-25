@@ -48,6 +48,7 @@ defmodule SymphonyElixir.Config.Schema do
       field(:kind, :string)
       field(:endpoint, :string, default: "https://api.linear.app/graphql")
       field(:api_key, :string)
+      field(:project_id, :string)
       field(:project_slug, :string)
       field(:assignee, :string)
       field(:required_labels, {:array, :string}, default: [])
@@ -65,6 +66,7 @@ defmodule SymphonyElixir.Config.Schema do
           :kind,
           :endpoint,
           :api_key,
+          :project_id,
           :project_slug,
           :assignee,
           :required_labels,
@@ -232,6 +234,7 @@ defmodule SymphonyElixir.Config.Schema do
 
       field(:thread_sandbox, :string, default: "workspace-write")
       field(:turn_sandbox_policy, :map)
+      field(:permission_profile, :map)
       field(:turn_timeout_ms, :integer, default: 3_600_000)
       field(:read_timeout_ms, :integer, default: 5_000)
       field(:stall_timeout_ms, :integer, default: 300_000)
@@ -247,16 +250,26 @@ defmodule SymphonyElixir.Config.Schema do
           :approval_policy,
           :thread_sandbox,
           :turn_sandbox_policy,
+          :permission_profile,
           :turn_timeout_ms,
           :read_timeout_ms,
           :stall_timeout_ms
         ],
         empty_values: []
       )
+      |> maybe_clear_legacy_sandbox_default(attrs)
       |> validate_required([:command])
       |> validate_number(:turn_timeout_ms, greater_than: 0)
       |> validate_number(:read_timeout_ms, greater_than: 0)
       |> validate_number(:stall_timeout_ms, greater_than_or_equal_to: 0)
+    end
+
+    defp maybe_clear_legacy_sandbox_default(changeset, attrs) when is_map(attrs) do
+      if Map.has_key?(attrs, "permission_profile") and not Map.has_key?(attrs, "thread_sandbox") do
+        put_change(changeset, :thread_sandbox, nil)
+      else
+        changeset
+      end
     end
   end
 
@@ -354,6 +367,7 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   embedded_schema do
+    field(:secrets_resolved, :boolean, virtual: true, default: false)
     embeds_one(:tracker, Tracker, on_replace: :update, defaults_to_struct: true)
     embeds_one(:polling, Polling, on_replace: :update, defaults_to_struct: true)
     embeds_one(:workspace, Workspace, on_replace: :update, defaults_to_struct: true)
@@ -365,8 +379,8 @@ defmodule SymphonyElixir.Config.Schema do
     embeds_one(:server, Server, on_replace: :update, defaults_to_struct: true)
   end
 
-  @spec parse(map()) :: {:ok, %__MODULE__{}} | {:error, {:invalid_workflow_config, String.t()}}
-  def parse(config) when is_map(config) do
+  @spec parse(map(), keyword()) :: {:ok, %__MODULE__{}} | {:error, {:invalid_workflow_config, String.t()}}
+  def parse(config, opts \\ []) when is_map(config) and is_list(opts) do
     normalized = config |> normalize_keys() |> drop_nil_values()
 
     with :ok <- validate_strict_numeric_types(normalized) do
@@ -375,7 +389,7 @@ defmodule SymphonyElixir.Config.Schema do
       |> apply_action(:validate)
       |> case do
         {:ok, settings} ->
-          {:ok, finalize_settings(settings)}
+          {:ok, finalize_settings(settings, Keyword.get(opts, :resolve_secrets, true))}
 
         {:error, changeset} ->
           {:error, {:invalid_workflow_config, format_errors(changeset)}}
@@ -450,7 +464,7 @@ defmodule SymphonyElixir.Config.Schema do
   end
 
   @spec resolve_runtime_turn_sandbox_policy(%__MODULE__{}, Path.t() | nil, keyword()) ::
-          {:ok, map()} | {:error, term()}
+          {:ok, map() | nil} | {:error, term()}
   def resolve_runtime_turn_sandbox_policy(settings, workspace \\ nil, opts \\ []) do
     if hard_isolation?(settings) do
       resolve_hard_isolation_turn_sandbox_policy(settings, workspace, opts)
@@ -522,11 +536,21 @@ defmodule SymphonyElixir.Config.Schema do
     |> cast_embed(:server, with: &Server.changeset/2)
   end
 
-  defp finalize_settings(settings) do
+  defp finalize_settings(settings, resolve_secrets?) do
     tracker = %{
       settings.tracker
-      | api_key: resolve_secret_setting(settings.tracker.api_key, System.get_env("LINEAR_API_KEY")),
-        assignee: resolve_secret_setting(settings.tracker.assignee, System.get_env("LINEAR_ASSIGNEE"))
+      | api_key:
+          maybe_resolve_secret_setting(
+            settings.tracker.api_key,
+            "LINEAR_API_KEY",
+            resolve_secrets?
+          ),
+        assignee:
+          maybe_resolve_secret_setting(
+            settings.tracker.assignee,
+            "LINEAR_ASSIGNEE",
+            resolve_secrets?
+          )
     }
 
     workspace = %{
@@ -537,11 +561,23 @@ defmodule SymphonyElixir.Config.Schema do
     codex = %{
       settings.codex
       | approval_policy: normalize_keys(settings.codex.approval_policy),
-        turn_sandbox_policy: normalize_optional_map(settings.codex.turn_sandbox_policy)
+        turn_sandbox_policy: normalize_optional_map(settings.codex.turn_sandbox_policy),
+        permission_profile: normalize_optional_map(settings.codex.permission_profile)
     }
 
-    %{settings | tracker: tracker, workspace: workspace, codex: codex}
+    %{
+      settings
+      | tracker: tracker,
+        workspace: workspace,
+        codex: codex,
+        secrets_resolved: resolve_secrets?
+    }
   end
+
+  defp maybe_resolve_secret_setting(value, env_name, true),
+    do: resolve_secret_setting(value, System.get_env(env_name))
+
+  defp maybe_resolve_secret_setting(value, _env_name, false), do: value
 
   defp normalize_keys(value) when is_map(value) do
     Enum.reduce(value, %{}, fn {key, raw_value}, normalized ->
@@ -662,86 +698,21 @@ defmodule SymphonyElixir.Config.Schema do
     {:error, {:unsafe_turn_sandbox_policy, {:invalid_workspace_root, workspace_root}}}
   end
 
-  defp resolve_hard_isolation_turn_sandbox_policy(settings, workspace, opts) do
+  defp resolve_hard_isolation_turn_sandbox_policy(settings, _workspace, opts) do
     cond do
       Keyword.get(opts, :remote, false) ->
         {:error, {:unsafe_turn_sandbox_policy, :restricted_remote_worker_not_supported}}
 
-      not is_map(settings.codex.turn_sandbox_policy) ->
-        {:error, {:unsafe_turn_sandbox_policy, :explicit_policy_required}}
+      not is_map(settings.codex.permission_profile) ->
+        {:error, {:unsafe_permission_profile, :explicit_profile_required}}
+
+      not is_nil(settings.codex.turn_sandbox_policy) ->
+        {:error, {:unsafe_permission_profile, :legacy_turn_sandbox_policy_forbidden}}
 
       true ->
-        with :ok <- validate_hard_isolation_policy(settings.codex.turn_sandbox_policy),
-             workspace_root <- default_workspace_root(workspace, settings.workspace.root),
-             expanded_workspace_root <- expand_local_workspace_root(workspace_root),
-             {:ok, canonical_workspace_root} <- PathSafety.canonicalize(expanded_workspace_root) do
-          {:ok,
-           %{
-             "type" => "workspaceWrite",
-             "writableRoots" => [canonical_workspace_root],
-             "networkAccess" => true,
-             "excludeTmpdirEnvVar" => true,
-             "excludeSlashTmp" => true
-           }}
-        end
+        {:ok, nil}
     end
   end
-
-  defp validate_hard_isolation_policy(policy) when is_map(policy) do
-    allowed_keys =
-      MapSet.new([
-        "type",
-        "networkAccess",
-        "excludeTmpdirEnvVar",
-        "excludeSlashTmp"
-      ])
-
-    unexpected_keys =
-      policy
-      |> Map.keys()
-      |> Enum.reject(&MapSet.member?(allowed_keys, &1))
-
-    cond do
-      contains_danger_full_access?(policy) ->
-        {:error, {:unsafe_turn_sandbox_policy, :danger_full_access}}
-
-      unexpected_keys != [] ->
-        {:error, {:unsafe_turn_sandbox_policy, {:unexpected_keys, Enum.sort(unexpected_keys)}}}
-
-      Map.get(policy, "type") != "workspaceWrite" ->
-        {:error, {:unsafe_turn_sandbox_policy, :workspace_write_required}}
-
-      Map.get(policy, "networkAccess") != true ->
-        {:error, {:unsafe_turn_sandbox_policy, :network_access_required}}
-
-      Map.get(policy, "excludeTmpdirEnvVar") != true ->
-        {:error, {:unsafe_turn_sandbox_policy, :tmpdir_exclusion_required}}
-
-      Map.get(policy, "excludeSlashTmp") != true ->
-        {:error, {:unsafe_turn_sandbox_policy, :slash_tmp_exclusion_required}}
-
-      true ->
-        :ok
-    end
-  end
-
-  defp contains_danger_full_access?(value) when is_map(value) do
-    Enum.any?(value, fn {key, nested} ->
-      contains_danger_full_access?(key) or contains_danger_full_access?(nested)
-    end)
-  end
-
-  defp contains_danger_full_access?(value) when is_list(value),
-    do: Enum.any?(value, &contains_danger_full_access?/1)
-
-  defp contains_danger_full_access?(value) when is_binary(value) do
-    value
-    |> String.replace(~r/[^A-Za-z]/, "")
-    |> String.downcase()
-    |> Kernel.==("dangerfullaccess")
-  end
-
-  defp contains_danger_full_access?(_value), do: false
 
   defp default_workspace_root(workspace, _fallback) when is_binary(workspace) and workspace != "",
     do: workspace

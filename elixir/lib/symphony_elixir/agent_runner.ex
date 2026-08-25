@@ -5,7 +5,7 @@ defmodule SymphonyElixir.AgentRunner do
 
   require Logger
   alias SymphonyElixir.Codex.AppServer
-  alias SymphonyElixir.{Config, Linear.Issue, PromptBuilder, Tracker, Workspace}
+  alias SymphonyElixir.{Config, Linear.Issue, PromptBuilder, Redaction, Tracker, Workspace}
 
   @type worker_host :: String.t() | nil
 
@@ -19,6 +19,11 @@ defmodule SymphonyElixir.AgentRunner do
 
   @spec run(map(), pid() | nil, keyword()) :: :ok | no_return()
   def run(issue, codex_update_recipient \\ nil, opts \\ []) do
+    case Config.runtime_admission() do
+      :ok -> :ok
+      {:error, reason} -> raise RuntimeError, "Runtime admission refused: #{inspect(reason)}"
+    end
+
     # The orchestrator owns host retries so one worker lifetime never hops machines.
     worker_host = selected_worker_host(Keyword.get(opts, :worker_host), Config.settings!().worker.ssh_hosts)
 
@@ -29,8 +34,9 @@ defmodule SymphonyElixir.AgentRunner do
         :ok
 
       {:error, reason} ->
-        Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(reason)}")
-        raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(reason)}"
+        redacted_reason = Redaction.redact(reason)
+        Logger.error("Agent run failed for #{issue_context(issue)}: #{inspect(redacted_reason)}")
+        raise RuntimeError, "Agent run failed for #{issue_context(issue)}: #{inspect(redacted_reason)}"
     end
   end
 

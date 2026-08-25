@@ -14,7 +14,7 @@ defmodule SymphonyElixir.Preflight do
   def hard_isolation_workflow?(workflow_path) when is_binary(workflow_path) do
     with true <- File.regular?(workflow_path),
          {:ok, %{config: raw_config}} <- Workflow.load(workflow_path),
-         {:ok, settings} <- Schema.parse(raw_config) do
+         {:ok, settings} <- Schema.parse(raw_config, resolve_secrets: false) do
       HardIsolation.enabled?(settings)
     else
       _ -> false
@@ -29,8 +29,10 @@ defmodule SymphonyElixir.Preflight do
     with :ok <- require_secret_free_process_environment(),
          :ok <- require_runtime_not_started(),
          true <- File.regular?(expanded_workflow_path) || {:error, :workflow_file_not_found},
-         {:ok, %{config: raw_config}} <- Workflow.load(expanded_workflow_path),
-         {:ok, settings} <- Schema.parse(raw_config),
+         {:ok, workflow_sha256} <- required_workflow_sha256(),
+         {:ok, %{config: raw_config}} <-
+           Workflow.load_verified(expanded_workflow_path, workflow_sha256),
+         {:ok, settings} <- Schema.parse(raw_config, resolve_secrets: false),
          :ok <- validate_base_settings(settings),
          true <- HardIsolation.enabled?(settings) || {:error, :hard_isolation_required},
          :ok <- HardIsolation.validate_settings(settings, :preflight),
@@ -107,6 +109,9 @@ defmodule SymphonyElixir.Preflight do
       capabilities: HardIsolation.capabilities(),
       workflow_path: workflow_path,
       tracker: %{
+        endpoint: settings.tracker.endpoint,
+        api_key_reference: settings.tracker.api_key,
+        project_id: settings.tracker.project_id,
         project_slug: settings.tracker.project_slug,
         mutation_project_allowlist: settings.tracker.mutation_project_allowlist,
         required_labels: settings.tracker.required_labels
@@ -119,8 +124,9 @@ defmodule SymphonyElixir.Preflight do
       },
       workspace: workspace,
       sandbox: %{
-        thread: settings.codex.thread_sandbox,
-        resolved_turn_policy: resolved_turn_policy
+        permission_profile: settings.codex.permission_profile,
+        legacy_thread_sandbox: settings.codex.thread_sandbox,
+        legacy_turn_sandbox_policy: resolved_turn_policy
       },
       hooks: %{
         runner_kind: get_in(settings.hooks.runner, ["kind"]),
@@ -150,6 +156,16 @@ defmodule SymphonyElixir.Preflight do
         hook_isolation: hook_environment.isolation
       }
     }
+  end
+
+  defp required_workflow_sha256 do
+    with "1" <- System.get_env("SYMPHONY_REQUIRE_HARD_ISOLATION"),
+         value when is_binary(value) <- System.get_env("SYMPHONY_WORKFLOW_SHA256"),
+         true <- String.match?(value, ~r/^[0-9a-f]{64}$/) do
+      {:ok, value}
+    else
+      _ -> {:error, :locked_workflow_digest_required_for_preflight}
+    end
   end
 
   defp tmp_values(tmp) do

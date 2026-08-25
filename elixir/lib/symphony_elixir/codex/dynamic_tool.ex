@@ -46,6 +46,13 @@ defmodule SymphonyElixir.Codex.DynamicTool do
 
   @spec execute(String.t() | nil, term(), keyword()) :: map()
   def execute(tool, arguments, opts \\ []) do
+    case Config.runtime_admission() do
+      :ok -> do_execute(tool, arguments, opts)
+      {:error, reason} -> failure_response(tool_error_payload({:runtime_admission_refused, reason}))
+    end
+  end
+
+  defp do_execute(tool, arguments, opts) do
     case tool do
       @linear_graphql_tool ->
         if scoped_mutations?() do
@@ -72,16 +79,22 @@ defmodule SymphonyElixir.Codex.DynamicTool do
 
   @spec tool_specs(map() | nil) :: [map()]
   def tool_specs(issue \\ nil) do
-    if scoped_mutations?() do
-      scoped_tool_specs(issue)
-    else
-      [
-        %{
-          "name" => @linear_graphql_tool,
-          "description" => @linear_graphql_description,
-          "inputSchema" => @linear_graphql_input_schema
-        }
-      ]
+    case Config.runtime_admission() do
+      :ok ->
+        if scoped_mutations?() do
+          scoped_tool_specs(issue)
+        else
+          [
+            %{
+              "name" => @linear_graphql_tool,
+              "description" => @linear_graphql_description,
+              "inputSchema" => @linear_graphql_input_schema
+            }
+          ]
+        end
+
+      {:error, _reason} ->
+        []
     end
   end
 
@@ -142,15 +155,45 @@ defmodule SymphonyElixir.Codex.DynamicTool do
     Config.settings!().tracker.mutation_project_allowlist != []
   end
 
+  defp issue_in_mutation_scope?(%{project_id: project_id, project_slug: project_slug})
+       when is_binary(project_id) and is_binary(project_slug) do
+    issue_in_configured_scope?(project_id, project_slug)
+  end
+
+  defp issue_in_mutation_scope?(%{
+         "project_id" => project_id,
+         "project_slug" => project_slug
+       })
+       when is_binary(project_id) and is_binary(project_slug) do
+    issue_in_configured_scope?(project_id, project_slug)
+  end
+
   defp issue_in_mutation_scope?(%{project_slug: project_slug}) when is_binary(project_slug) do
-    project_slug in Config.settings!().tracker.mutation_project_allowlist
+    settings = Config.settings!()
+
+    not SymphonyElixir.HardIsolation.enabled?(settings) and
+      project_slug in settings.tracker.mutation_project_allowlist
   end
 
   defp issue_in_mutation_scope?(%{"project_slug" => project_slug}) when is_binary(project_slug) do
-    project_slug in Config.settings!().tracker.mutation_project_allowlist
+    settings = Config.settings!()
+
+    not SymphonyElixir.HardIsolation.enabled?(settings) and
+      project_slug in settings.tracker.mutation_project_allowlist
   end
 
   defp issue_in_mutation_scope?(_issue), do: false
+
+  defp issue_in_configured_scope?(project_id, project_slug) do
+    settings = Config.settings!()
+    scope = SymphonyElixir.HardIsolation.trusted_scope()
+
+    if SymphonyElixir.HardIsolation.enabled?(settings) do
+      project_id == scope.project_id and project_slug == scope.project_slug
+    else
+      project_slug in settings.tracker.mutation_project_allowlist
+    end
+  end
 
   defp execute_linear_graphql(arguments, opts) do
     linear_client = Keyword.get(opts, :linear_client, &Client.graphql/3)

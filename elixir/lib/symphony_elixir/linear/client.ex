@@ -4,7 +4,7 @@ defmodule SymphonyElixir.Linear.Client do
   """
 
   require Logger
-  alias SymphonyElixir.{Config, Linear.Issue}
+  alias SymphonyElixir.{Config, HardIsolation, Linear.Issue, Redaction}
 
   @issue_page_size 50
   @max_error_body_log_bytes 1_000
@@ -113,6 +113,12 @@ defmodule SymphonyElixir.Linear.Client do
 
   @spec fetch_candidate_issues() :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_candidate_issues do
+    with :ok <- Config.runtime_admission() do
+      do_fetch_candidate_issues()
+    end
+  end
+
+  defp do_fetch_candidate_issues do
     tracker = Config.settings!().tracker
     project_slug = tracker.project_slug
 
@@ -132,6 +138,12 @@ defmodule SymphonyElixir.Linear.Client do
 
   @spec fetch_issues_by_states([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_issues_by_states(state_names) when is_list(state_names) do
+    with :ok <- Config.runtime_admission() do
+      do_fetch_issues_by_states(state_names)
+    end
+  end
+
+  defp do_fetch_issues_by_states(state_names) do
     normalized_states = Enum.map(state_names, &to_string/1) |> Enum.uniq()
 
     if normalized_states == [] do
@@ -155,6 +167,12 @@ defmodule SymphonyElixir.Linear.Client do
 
   @spec fetch_issue_states_by_ids([String.t()]) :: {:ok, [Issue.t()]} | {:error, term()}
   def fetch_issue_states_by_ids(issue_ids) when is_list(issue_ids) do
+    with :ok <- Config.runtime_admission() do
+      do_fetch_issue_states_by_ids(issue_ids)
+    end
+  end
+
+  defp do_fetch_issue_states_by_ids(issue_ids) do
     ids = Enum.uniq(issue_ids)
 
     case ids do
@@ -171,6 +189,12 @@ defmodule SymphonyElixir.Linear.Client do
   @spec graphql(String.t(), map(), keyword()) :: {:ok, map()} | {:error, term()}
   def graphql(query, variables \\ %{}, opts \\ [])
       when is_binary(query) and is_map(variables) and is_list(opts) do
+    with :ok <- Config.runtime_admission() do
+      do_graphql(query, variables, opts)
+    end
+  end
+
+  defp do_graphql(query, variables, opts) do
     payload = build_graphql_payload(query, variables, Keyword.get(opts, :operation_name))
     request_fun = Keyword.get(opts, :request_fun, &post_graphql_request/2)
 
@@ -187,8 +211,9 @@ defmodule SymphonyElixir.Linear.Client do
         {:error, {:linear_api_status, response.status}}
 
       {:error, reason} ->
-        Logger.error("Linear GraphQL request failed: #{inspect(reason)}")
-        {:error, {:linear_api_request, reason}}
+        redacted_reason = Redaction.redact(reason)
+        Logger.error("Linear GraphQL request failed: #{inspect(redacted_reason)}")
+        {:error, {:linear_api_request, redacted_reason}}
     end
   end
 
@@ -368,6 +393,7 @@ defmodule SymphonyElixir.Linear.Client do
 
   defp summarize_error_body(body) when is_binary(body) do
     body
+    |> Redaction.redact()
     |> String.replace(~r/\s+/, " ")
     |> String.trim()
     |> truncate_error_body()
@@ -376,6 +402,7 @@ defmodule SymphonyElixir.Linear.Client do
 
   defp summarize_error_body(body) do
     body
+    |> Redaction.redact()
     |> inspect(limit: 20, printable_limit: @max_error_body_log_bytes)
     |> truncate_error_body()
   end
@@ -406,6 +433,7 @@ defmodule SymphonyElixir.Linear.Client do
     Req.post(Config.settings!().tracker.endpoint,
       headers: headers,
       json: payload,
+      redirect: false,
       connect_options: [timeout: 30_000]
     )
   end
@@ -416,15 +444,49 @@ defmodule SymphonyElixir.Linear.Client do
       |> Enum.map(&normalize_issue(&1, assignee_filter))
       |> Enum.reject(&is_nil(&1))
 
-    {:ok, issues}
+    with :ok <- validate_returned_issue_scope(issues) do
+      {:ok, issues}
+    end
   end
 
   defp decode_linear_response(%{"errors" => errors}, _assignee_filter) do
-    {:error, {:linear_graphql_errors, errors}}
+    {:error, {:linear_graphql_errors, Redaction.redact(errors)}}
   end
 
   defp decode_linear_response(_unknown, _assignee_filter) do
     {:error, :linear_unknown_payload}
+  end
+
+  defp validate_returned_issue_scope(issues) when is_list(issues) do
+    settings = Config.settings!()
+
+    if HardIsolation.enabled?(settings) do
+      trusted = HardIsolation.trusted_scope()
+
+      denied =
+        Enum.filter(issues, fn issue ->
+          issue.project_id != trusted.project_id or issue.project_slug != trusted.project_slug
+        end)
+
+      case denied do
+        [] ->
+          :ok
+
+        _ ->
+          {:error,
+           {:linear_issue_project_scope_mismatch,
+            Enum.map(denied, fn issue ->
+              %{
+                id: issue.id,
+                identifier: issue.identifier,
+                project_id: issue.project_id,
+                project_slug: issue.project_slug
+              }
+            end)}}
+      end
+    else
+      :ok
+    end
   end
 
   defp decode_linear_page_response(

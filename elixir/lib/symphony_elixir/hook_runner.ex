@@ -14,26 +14,32 @@ defmodule SymphonyElixir.HookRunner do
 
   @spec run(String.t(), Path.t()) :: command_result()
   def run(command, workspace) when is_binary(command) and is_binary(workspace) do
-    settings = Config.settings!()
+    case Config.runtime_admission() do
+      :ok ->
+        settings = Config.settings!()
 
-    if HardIsolation.enabled?(settings) do
-      run_restricted(settings, command, workspace, :runtime)
-    else
-      System.cmd("sh", ["-lc", command], cd: workspace, stderr_to_stdout: true)
+        if HardIsolation.enabled?(settings) do
+          run_restricted(settings, command, workspace, :runtime)
+        else
+          System.cmd("sh", ["-lc", command], cd: workspace, stderr_to_stdout: true)
+        end
+
+      {:error, reason} ->
+        {"runtime admission refused: #{inspect(reason)}", 126}
     end
   end
 
   @spec validate_runtime_dependencies(Config.Schema.t()) :: :ok | {:error, term()}
   def validate_runtime_dependencies(%Config.Schema{} = settings) do
     if HardIsolation.enabled?(settings) do
-      with {:ok, wsl} <- find_wsl(),
-           {:ok, distribution} <- runner_distribution(settings),
-           {:ok, environment} <-
+      with {:ok, environment} <-
              EnvironmentPolicy.resolve_preflight(
                settings,
                :hook,
                Path.join(settings.workspace.root, "__symphony_preflight_issue__")
-             ) do
+             ),
+           {:ok, wsl} <- EnvironmentPolicy.locked_wsl_binary(environment),
+           {:ok, distribution} <- runner_distribution(settings) do
         command =
           "test \"$(id -u)\" = 0 && " <>
             "command -v unshare >/dev/null && command -v findmnt >/dev/null && " <>
@@ -112,7 +118,7 @@ defmodule SymphonyElixir.HookRunner do
     with {:ok, _workspace_paths} <- HardIsolation.validate_workspace(settings, workspace),
          {:ok, environment} <- resolve_hook_environment(settings, workspace, mode),
          :ok <- EnvironmentPolicy.prepare_clone_local_files(environment),
-         {:ok, wsl} <- find_wsl(),
+         {:ok, wsl} <- EnvironmentPolicy.locked_wsl_binary(environment),
          {:ok, distribution} <- runner_distribution(settings),
          {:ok, wsl_workspace} <- windows_path_to_wsl(wsl, distribution, workspace, environment) do
       forwarded_keys = forwarded_wsl_keys(settings, environment)
@@ -294,13 +300,6 @@ defmodule SymphonyElixir.HookRunner do
     end
   end
 
-  defp find_wsl do
-    case System.find_executable("wsl.exe") || System.find_executable("wsl") do
-      nil -> {:error, :wsl_not_found}
-      executable -> {:ok, executable}
-    end
-  end
-
   defp windows_path_to_wsl(wsl, distribution, path, environment) do
     case System.cmd(
            wsl,
@@ -333,7 +332,18 @@ defmodule SymphonyElixir.HookRunner do
 
     configured
     |> Enum.map(&String.upcase/1)
-    |> Enum.reject(&(&1 in ["PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "WSLENV"]))
+    |> Enum.reject(
+      &(&1 in [
+          "PATH",
+          "SYSTEMROOT",
+          "WINDIR",
+          "COMSPEC",
+          "PATHEXT",
+          "WSLENV",
+          "SYMPHONY_WSL_BINARY",
+          "SYMPHONY_WSL_BINARY_SHA256"
+        ])
+    )
     |> Enum.filter(&Map.has_key?(environment.values, &1))
     |> Enum.uniq()
     |> Enum.sort()

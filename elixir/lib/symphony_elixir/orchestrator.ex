@@ -51,6 +51,13 @@ defmodule SymphonyElixir.Orchestrator do
 
   @impl true
   def init(_opts) do
+    case Config.runtime_admission() do
+      :ok -> init_after_admission()
+      {:error, reason} -> {:stop, {:runtime_admission_refused, reason}}
+    end
+  end
+
+  defp init_after_admission do
     now_ms = System.monotonic_time(:millisecond)
     config = Config.settings!()
 

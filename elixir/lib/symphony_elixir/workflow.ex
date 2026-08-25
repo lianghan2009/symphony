@@ -60,6 +60,25 @@ defmodule SymphonyElixir.Workflow do
     end
   end
 
+  @doc false
+  @spec load_verified(Path.t(), String.t()) :: {:ok, loaded_workflow()} | {:error, term()}
+  def load_verified(path, expected_sha256)
+      when is_binary(path) and is_binary(expected_sha256) do
+    case File.read(path) do
+      {:ok, content} ->
+        actual_sha256 = :crypto.hash(:sha256, content) |> Base.encode16(case: :lower)
+
+        if actual_sha256 == expected_sha256 do
+          parse(content)
+        else
+          {:error, {:workflow_sha256_mismatch, %{path: path, expected: expected_sha256, actual: actual_sha256}}}
+        end
+
+      {:error, reason} ->
+        {:error, {:missing_workflow_file, path, reason}}
+    end
+  end
+
   defp parse(content) do
     {front_matter_lines, prompt_lines} = split_front_matter(content)
 
